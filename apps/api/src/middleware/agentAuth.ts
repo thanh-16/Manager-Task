@@ -9,14 +9,41 @@ import type { AgentKeyContext, AppDeps, AppEnv } from '../types.js';
 const LAST_USED_THROTTLE_MS = 60_000;
 const AGENT_WRITE_SCOPES = new Set<AgentScope>(['pages:write', 'tasks:write', 'comments:write']);
 
-export function requireAgentKey(deps: AppDeps): MiddlewareHandler<AppEnv> {
+export function extractAgentApiKey(
+  getHeader: (name: string) => string | undefined,
+  allowBearerApiKey = false
+): string {
+  const xApiKey = (getHeader('x-api-key') || '').trim();
+  if (xApiKey) {
+    return xApiKey;
+  }
+  if (allowBearerApiKey) {
+    const authHeader = (getHeader('authorization') || '').trim();
+    if (/^Bearer\s+/i.test(authHeader)) {
+      const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+      // Only accept TeamDesk API keys (tdk_...); never accept user session JWTs
+      if (token.startsWith('tdk_')) {
+        return token;
+      }
+    }
+  }
+  return '';
+}
+
+export function requireAgentKey(
+  deps: AppDeps,
+  options?: { allowBearerApiKey?: boolean }
+): MiddlewareHandler<AppEnv> {
+  const allowBearerApiKey = options?.allowBearerApiKey ?? false;
   return async (c, next) => {
-    const rawKey = (c.req.header('x-api-key') || '').trim();
+    const rawKey = extractAgentApiKey((name) => c.req.header(name), allowBearerApiKey);
     if (!rawKey || !rawKey.startsWith('tdk_') || rawKey.length < 20) {
       throw new AppError({
         status: 401,
         title: 'Missing API Key',
-        detail: 'Provide a valid TeamDesk Agent API key in the X-API-Key header.',
+        detail: allowBearerApiKey
+          ? 'Provide a valid TeamDesk Agent API key in X-API-Key or Authorization: Bearer tdk_... header.'
+          : 'Provide a valid TeamDesk Agent API key in the X-API-Key header.',
         errorCode: 'INVALID_API_KEY'
       });
     }

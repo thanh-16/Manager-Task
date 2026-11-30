@@ -165,7 +165,7 @@ export const DatabasePropertyTypeSchema = z.enum([
 ]);
 export type DatabasePropertyType = z.infer<typeof DatabasePropertyTypeSchema>;
 
-export const DatabaseViewTypeSchema = z.enum(['table', 'board', 'list']);
+export const DatabaseViewTypeSchema = z.enum(['table', 'board', 'list', 'timeline']);
 export type DatabaseViewType = z.infer<typeof DatabaseViewTypeSchema>;
 
 export const SelectOptionSchema = z.object({
@@ -351,26 +351,38 @@ export const PageDetailSchema = z.object({
 });
 export type PageDetailDto = z.infer<typeof PageDetailSchema>;
 
-export const CreateDatabaseItemSchema = z.object({
-  title: z.string().trim().min(1).max(200),
-  statusKey: z.string().trim().min(1).max(40).default('todo'),
-  priorityKey: z.string().trim().min(1).max(40).default('medium'),
-  assigneeId: z.string().uuid().nullable().optional(),
-  dueDate: z.string().datetime().nullable().optional(),
-  markdown: z.string().max(200_000).optional(),
-  customValues: CustomValuesMapSchema.optional()
-});
+export const CreateDatabaseItemSchema = z
+  .object({
+    title: z.string().trim().min(1).max(200),
+    statusKey: z.string().trim().min(1).max(40).default('todo'),
+    priorityKey: z.string().trim().min(1).max(40).default('medium'),
+    assigneeId: z.string().uuid().nullable().optional(),
+    startDate: z.string().datetime().nullable().optional(),
+    dueDate: z.string().datetime().nullable().optional(),
+    markdown: z.string().max(200_000).optional(),
+    customValues: CustomValuesMapSchema.optional()
+  })
+  .refine(
+    (data) => !data.startDate || !data.dueDate || Date.parse(data.startDate) <= Date.parse(data.dueDate),
+    { path: ['dueDate'], message: 'dueDate must be on or after startDate.' }
+  );
 export type CreateDatabaseItemRequest = z.infer<typeof CreateDatabaseItemSchema>;
 
-export const UpdateDatabaseItemSchema = z.object({
-  title: z.string().trim().min(1).max(200).optional(),
-  statusKey: z.string().trim().min(1).max(40).optional(),
-  priorityKey: z.string().trim().min(1).max(40).optional(),
-  assigneeId: z.string().uuid().nullable().optional(),
-  dueDate: z.string().datetime().nullable().optional(),
-  customValues: CustomValuesMapSchema.optional(),
-  rowVersion: z.number().int().min(1)
-});
+export const UpdateDatabaseItemSchema = z
+  .object({
+    title: z.string().trim().min(1).max(200).optional(),
+    statusKey: z.string().trim().min(1).max(40).optional(),
+    priorityKey: z.string().trim().min(1).max(40).optional(),
+    assigneeId: z.string().uuid().nullable().optional(),
+    startDate: z.string().datetime().nullable().optional(),
+    dueDate: z.string().datetime().nullable().optional(),
+    customValues: CustomValuesMapSchema.optional(),
+    rowVersion: z.number().int().min(1)
+  })
+  .refine(
+    (data) => !data.startDate || !data.dueDate || Date.parse(data.startDate) <= Date.parse(data.dueDate),
+    { path: ['dueDate'], message: 'dueDate must be on or after startDate.' }
+  );
 export type UpdateDatabaseItemRequest = z.infer<typeof UpdateDatabaseItemSchema>;
 
 export const MoveDatabaseItemSchema = z.object({
@@ -399,6 +411,7 @@ export const DatabaseItemSummarySchema = z.object({
       email: z.string()
     })
     .nullable(),
+  startDate: z.string().nullable().optional(),
   dueDate: z.string().nullable(),
   position: z.string(),
   rowVersion: z.number().int(),
@@ -408,6 +421,40 @@ export const DatabaseItemSummarySchema = z.object({
   updatedAt: z.string()
 });
 export type DatabaseItemSummaryContract = z.infer<typeof DatabaseItemSummarySchema>;
+
+// ---- Workspace Templates (Notion-style Page & Task Templates) ----
+export const TemplateKindSchema = z.enum(['page', 'task']);
+export const TemplateCategorySchema = z.enum(['engineering', 'product', 'meetings', 'operations', 'general']);
+
+export const CreateTemplateSchema = z.object({
+  kind: TemplateKindSchema,
+  category: TemplateCategorySchema.default('general'),
+  name: z.string().trim().min(2).max(120),
+  description: z.string().trim().max(300).default(''),
+  icon: z.string().trim().min(1).max(32).default('file-text'),
+  defaultTitle: z.string().trim().min(1).max(200).default('Untitled'),
+  markdown: z.string().max(200_000).default(''),
+  defaultStatusKey: z.string().trim().min(1).max(40).nullable().optional(),
+  defaultPriorityKey: z.string().trim().min(1).max(40).nullable().optional()
+});
+export type CreateTemplateRequest = z.infer<typeof CreateTemplateSchema>;
+
+export const ApplyTemplateSchema = z
+  .object({
+    spaceId: z.string().uuid().optional(),
+    parentPageId: z.string().uuid().nullable().optional(),
+    databaseId: z.string().uuid().optional(),
+    title: z.string().trim().min(1).max(200).optional(),
+    statusKey: z.string().trim().min(1).max(40).optional(),
+    priorityKey: z.string().trim().min(1).max(40).optional(),
+    startDate: z.string().datetime().nullable().optional(),
+    dueDate: z.string().datetime().nullable().optional()
+  })
+  .refine(
+    (data) => !data.startDate || !data.dueDate || Date.parse(data.startDate) <= Date.parse(data.dueDate),
+    { path: ['dueDate'], message: 'dueDate must be on or after startDate.' }
+  );
+export type ApplyTemplateRequest = z.infer<typeof ApplyTemplateSchema>;
 
 // ---- Comments ----
 export const CreateCommentSchema = z.object({
@@ -443,15 +490,21 @@ export const CreateApiKeySchema = z.object({
 });
 export type CreateApiKeyRequest = z.infer<typeof CreateApiKeySchema>;
 
-export const AgentPushTaskSchema = z.object({
-  databaseId: z.string().uuid(),
-  title: z.string().trim().min(1).max(200),
-  statusKey: z.string().trim().min(1).max(40).default('todo'),
-  priorityKey: z.string().trim().min(1).max(40).default('medium'),
-  assigneeEmail: z.string().trim().email().nullable().optional(),
-  dueDate: z.string().datetime().nullable().optional(),
-  markdown: z.string().max(200_000).default('')
-});
+export const AgentPushTaskSchema = z
+  .object({
+    databaseId: z.string().uuid(),
+    title: z.string().trim().min(1).max(200),
+    statusKey: z.string().trim().min(1).max(40).default('todo'),
+    priorityKey: z.string().trim().min(1).max(40).default('medium'),
+    assigneeEmail: z.string().trim().email().nullable().optional(),
+    startDate: z.string().datetime().nullable().optional(),
+    dueDate: z.string().datetime().nullable().optional(),
+    markdown: z.string().max(200_000).default('')
+  })
+  .refine(
+    (data) => !data.startDate || !data.dueDate || Date.parse(data.startDate) <= Date.parse(data.dueDate),
+    { path: ['dueDate'], message: 'dueDate must be on or after startDate.' }
+  );
 export type AgentPushTaskRequest = z.infer<typeof AgentPushTaskSchema>;
 
 export const AgentUpdateTaskSchema = z
@@ -460,6 +513,7 @@ export const AgentUpdateTaskSchema = z
     statusKey: z.string().trim().min(1).max(40).optional(),
     priorityKey: z.string().trim().min(1).max(40).optional(),
     assigneeEmail: z.string().trim().email().nullable().optional(),
+    startDate: z.string().datetime().nullable().optional(),
     dueDate: z.string().datetime().nullable().optional(),
     appendMarkdown: z.string().max(100_000).optional(),
     replaceMarkdown: z.string().max(200_000).optional()
@@ -470,10 +524,15 @@ export const AgentUpdateTaskSchema = z
       data.statusKey !== undefined ||
       data.priorityKey !== undefined ||
       data.assigneeEmail !== undefined ||
+      data.startDate !== undefined ||
       data.dueDate !== undefined ||
       data.appendMarkdown !== undefined ||
       data.replaceMarkdown !== undefined,
     { message: 'At least one task update field must be provided.' }
+  )
+  .refine(
+    (data) => !data.startDate || !data.dueDate || Date.parse(data.startDate) <= Date.parse(data.dueDate),
+    { path: ['dueDate'], message: 'dueDate must be on or after startDate.' }
   );
 export type AgentUpdateTaskRequest = z.infer<typeof AgentUpdateTaskSchema>;
 

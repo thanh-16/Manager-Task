@@ -7,6 +7,7 @@ import {
   Copy,
   KeyRound,
   Lock,
+  Plug,
   Plus,
   RotateCcw,
   Shield,
@@ -48,8 +49,11 @@ export function SettingsIntegrationsPage() {
   const [createdPlainKey, setCreatedPlainKey] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+  const [mcpTab, setMcpTab] = useState<'remote' | 'stdio'>('remote');
+  const [copiedMcp, setCopiedMcp] = useState(false);
   const keyCopyTimerRef = useRef<number | null>(null);
   const snippetCopyTimerRef = useRef<number | null>(null);
+  const mcpCopyTimerRef = useRef<number | null>(null);
 
   // Scoped section errors & feedback
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
@@ -117,6 +121,7 @@ export function SettingsIntegrationsPage() {
     return () => {
       if (keyCopyTimerRef.current !== null) window.clearTimeout(keyCopyTimerRef.current);
       if (snippetCopyTimerRef.current !== null) window.clearTimeout(snippetCopyTimerRef.current);
+      if (mcpCopyTimerRef.current !== null) window.clearTimeout(mcpCopyTimerRef.current);
     };
   }, []);
 
@@ -362,6 +367,17 @@ export function SettingsIntegrationsPage() {
     }
   }
 
+  async function copyMcpSnippet(val: string) {
+    try {
+      await navigator.clipboard.writeText(val);
+      setCopiedMcp(true);
+      if (mcpCopyTimerRef.current !== null) window.clearTimeout(mcpCopyTimerRef.current);
+      mcpCopyTimerRef.current = window.setTimeout(() => setCopiedMcp(false), 2000);
+    } catch {
+      // Clipboard fallback unavailable
+    }
+  }
+
   function handleCreateKeySubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!keyName.trim() || selectedScopes.length === 0) return;
@@ -429,6 +445,7 @@ export function SettingsIntegrationsPage() {
 
   const defaultDbId = dbsQuery.data?.items[0]?.id || '<DATABASE_UUID>';
   const apiUrlDisplay = (import.meta.env.VITE_API_URL || window.location.origin).replace(/\/+$/, '');
+  const mcpKeyPlaceholder = createdPlainKey || '<TEAMDESK_AGENT_API_KEY>';
 
   const cliSnippet = `TEAMDESK_AGENT_API_KEY="${createdPlainKey || 'tdk_YOUR_API_KEY'}" \\
 node scripts/agent_push_task.mjs \\
@@ -438,6 +455,40 @@ node scripts/agent_push_task.mjs \\
   --status todo \\
   --priority high \\
   --markdown "## Đặc tả\\n- [ ] Hoàn thành backend\\n- [ ] Kiểm thử E2E"`;
+
+  const remoteMcpConfig = JSON.stringify(
+    {
+      mcpServers: {
+        teamdesk: {
+          url: `${apiUrlDisplay}/mcp`,
+          headers: {
+            'X-API-Key': mcpKeyPlaceholder
+          }
+        }
+      }
+    },
+    null,
+    2
+  );
+
+  const stdioMcpConfig = JSON.stringify(
+    {
+      mcpServers: {
+        teamdesk: {
+          command: 'node',
+          args: ['packages/mcp/dist/index.js'],
+          env: {
+            TEAMDESK_API_URL: apiUrlDisplay,
+            TEAMDESK_AGENT_API_KEY: mcpKeyPlaceholder
+          }
+        }
+      }
+    },
+    null,
+    2
+  );
+
+  const activeMcpConfig = mcpTab === 'remote' ? remoteMcpConfig : stdioMcpConfig;
 
   return (
     <div className="mx-auto max-w-5xl px-4 py-8 sm:px-8 space-y-10">
@@ -786,7 +837,7 @@ node scripts/agent_push_task.mjs \\
             <div className="overflow-x-auto rounded-xl border border-line bg-bg">
               <table className="w-full min-w-[740px] border-collapse text-left text-sm">
                 <thead>
-                  <tr className="border-b border-line bg-surface text-xs font-semibold uppercase text-muted">
+                  <tr className="border-b border-line bg-surface text-xs font-medium text-muted">
                     <th className="px-4 py-2.5">Tên khóa</th>
                     <th className="px-4 py-2.5">Tiền tố</th>
                     <th className="px-4 py-2.5">Scopes</th>
@@ -876,27 +927,130 @@ node scripts/agent_push_task.mjs \\
             )}
 
             {/* Antigravity Quick CLI / cURL Guide */}
-            <div className="rounded-xl border border-line bg-slate-900 p-4 text-slate-100">
+            <div className="rounded-xl border border-line bg-[#262522] p-4 text-[#f7f7f5]">
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold text-blue-300">
-                  <Terminal className="h-4 w-4 shrink-0" />
+                <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-[#8ec5fc]">
+                  <Terminal className="h-4 w-4 shrink-0" strokeWidth={1.6} />
                   <span className="break-words">Lệnh đẩy Task trực tiếp từ Antigravity (API: {apiUrlDisplay})</span>
                 </span>
                 <button
                   type="button"
                   onClick={() => void copyCliSnippet(cliSnippet)}
-                  className="inline-flex min-h-[36px] sm:min-h-0 shrink-0 items-center gap-1 rounded bg-slate-800 px-2.5 sm:px-2 py-1.5 sm:py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+                  className="inline-flex min-h-[36px] sm:min-h-0 shrink-0 items-center gap-1 rounded bg-[#383632] px-2.5 sm:px-2 py-1.5 sm:py-1 text-[11px] font-medium text-[#f7f7f5] transition-colors hover:bg-[#494640]"
                 >
                   {copiedSnippet ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
                   <span>{copiedSnippet ? 'Đã chép lệnh' : 'Chép lệnh'}</span>
                 </button>
               </div>
-              <pre className="overflow-x-auto font-mono text-xs leading-relaxed text-slate-200">
+              <pre className="overflow-x-auto font-mono text-xs leading-relaxed text-[#e8e7e3]">
                 <code>{cliSnippet}</code>
               </pre>
             </div>
           </div>
         )}
+      </section>
+
+      {/* Section 1B: MCP Server Connection Guide */}
+      <section aria-label="Kết nối MCP Server" className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Plug className="h-5 w-5 text-accent" strokeWidth={1.6} />
+            <h2 className="text-lg font-semibold text-ink">
+              Kết nối MCP Server (Antigravity / Cursor / Claude)
+            </h2>
+          </div>
+
+          <div
+            role="tablist"
+            aria-label="Chế độ kết nối MCP Server"
+            className="inline-flex rounded-lg border border-line bg-surface p-0.5"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mcpTab === 'remote'}
+              onClick={() => {
+                setMcpTab('remote');
+                setCopiedMcp(false);
+              }}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                mcpTab === 'remote' ? 'bg-bg text-ink shadow-xs' : 'text-muted hover:text-ink'
+              }`}
+            >
+              Remote HTTP (/mcp)
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mcpTab === 'stdio'}
+              onClick={() => {
+                setMcpTab('stdio');
+                setCopiedMcp(false);
+              }}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                mcpTab === 'stdio' ? 'bg-bg text-ink shadow-xs' : 'text-muted hover:text-ink'
+              }`}
+            >
+              Local Stdio (packages/mcp)
+            </button>
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-line bg-surface p-4 space-y-3">
+          <p className="text-xs leading-relaxed text-muted">
+            {mcpTab === 'remote' ? (
+              <>
+                Kết nối trực tiếp qua Streamable HTTP tại{' '}
+                <code className="rounded bg-bg px-1.5 py-0.5 font-mono text-[11px] text-ink border border-line">
+                  {apiUrlDisplay}/mcp
+                </code>{' '}
+                với header{' '}
+                <code className="rounded bg-bg px-1.5 py-0.5 font-mono text-[11px] text-ink border border-line">
+                  X-API-Key
+                </code>
+                .
+              </>
+            ) : (
+              <>
+                Chạy tiến trình MCP cục bộ qua Stdio bằng{' '}
+                <code className="rounded bg-bg px-1.5 py-0.5 font-mono text-[11px] text-ink border border-line">
+                  node packages/mcp/dist/index.js
+                </code>{' '}
+                với biến môi trường{' '}
+                <code className="rounded bg-bg px-1.5 py-0.5 font-mono text-[11px] text-ink border border-line">
+                  TEAMDESK_API_URL
+                </code>{' '}
+                và{' '}
+                <code className="rounded bg-bg px-1.5 py-0.5 font-mono text-[11px] text-ink border border-line">
+                  TEAMDESK_AGENT_API_KEY
+                </code>
+                .
+              </>
+            )}
+          </p>
+
+          <div className="rounded-lg border border-line bg-[#262522] p-4 text-[#f7f7f5]">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-mono text-[11px] text-[#c7c5be]">
+                {mcpTab === 'remote' ? 'mcp_config.json — Remote HTTP' : 'mcp_config.json — Local Stdio'}
+              </span>
+              <button
+                type="button"
+                onClick={() => void copyMcpSnippet(activeMcpConfig)}
+                className="inline-flex min-h-[36px] sm:min-h-0 shrink-0 items-center gap-1 rounded bg-[#383632] px-2.5 sm:px-2 py-1.5 sm:py-1 text-[11px] font-medium text-[#f7f7f5] transition-colors hover:bg-[#494640]"
+              >
+                {copiedMcp ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                <span>{copiedMcp ? 'Đã chép cấu hình MCP' : 'Chép cấu hình MCP'}</span>
+              </button>
+            </div>
+            <pre
+              data-testid="mcp-config-snippet"
+              className="overflow-x-auto font-mono text-xs leading-relaxed text-[#e8e7e3]"
+            >
+              <code>{activeMcpConfig}</code>
+            </pre>
+          </div>
+        </div>
       </section>
 
       {/* Section 2: Team Members & RBAC */}
@@ -953,7 +1107,7 @@ node scripts/agent_push_task.mjs \\
         <div className="overflow-x-auto rounded-xl border border-line bg-bg">
           <table className="w-full min-w-[620px] border-collapse text-left text-sm">
             <thead>
-              <tr className="border-b border-line bg-surface text-xs font-semibold uppercase text-muted">
+              <tr className="border-b border-line bg-surface text-xs font-medium text-muted">
                 <th className="px-4 py-2.5">Thành viên</th>
                 <th className="px-4 py-2.5">Email</th>
                 <th className="px-4 py-2.5">Vai trò</th>
@@ -1131,7 +1285,7 @@ node scripts/agent_push_task.mjs \\
           role="dialog"
           aria-modal="true"
           aria-label="Đặt lại mật khẩu thành viên"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-900/40 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#2f2d28]/35 p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) {
               setResetTargetMember(null);

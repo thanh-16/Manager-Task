@@ -10,6 +10,7 @@ import {
   Flag,
   Kanban,
   Layers,
+  LayoutTemplate,
   Loader2,
   Lock,
   Plus,
@@ -23,6 +24,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   extractDateOnlyInput,
   normalizeDateOnlyToIso,
+  tipTapDocToMarkdown,
   type CustomPropertyValue,
   type CustomValuesMap,
   type TipTapDoc,
@@ -33,6 +35,7 @@ import { Badge, getInitials } from '../components/Badge';
 import { BlockEditor } from '../components/BlockEditor';
 import { CommentThread } from '../components/CommentThread';
 import { extractCustomValuesMap } from '../components/SidePeekDrawer';
+import { SaveAsTemplateModal } from '../components/TemplateGalleryModal';
 import {
   ApiClientError,
   api,
@@ -84,6 +87,9 @@ function PageEditorContent({ pageId }: { pageId: string | undefined }) {
   const [hasDirtyDraft, setHasDirtyDraft] = useState(false);
   const [editorReloadNonce, setEditorReloadNonce] = useState(0);
   const [customDrafts, setCustomDrafts] = useState<Record<string, string>>({});
+  const [saveTemplateOpen, setSaveTemplateOpen] = useState(false);
+  const [templateSavedNotice, setTemplateSavedNotice] = useState<string | null>(null);
+  const [dateError, setDateError] = useState<string | null>(null);
   const dirtyCustomKeysRef = useRef<Set<string>>(new Set());
 
   const mountedRef = useRef(true);
@@ -239,6 +245,8 @@ function PageEditorContent({ pageId }: { pageId: string | undefined }) {
       saveStatusRef.current = 'idle';
       setSaveError(null);
       setActionError(null);
+      setDateError(null);
+      setTemplateSavedNotice(null);
     }
   }, [pageId]);
 
@@ -609,6 +617,7 @@ function PageEditorContent({ pageId }: { pageId: string | undefined }) {
       statusKey?: string;
       priorityKey?: string;
       assigneeId?: string | null;
+      startDate?: string | null;
       dueDate?: string | null;
       customValues?: CustomValuesMap;
     }) =>
@@ -696,107 +705,136 @@ function PageEditorContent({ pageId }: { pageId: string | undefined }) {
   const members = membersQuery.data?.items ?? [];
 
   return (
-    <div className="mx-auto max-w-4xl px-4 py-6 sm:px-10">
-      {/* Top Breadcrumb + Action Bar */}
-      <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3">
-        <nav aria-label="Breadcrumb" className="flex min-w-0 flex-wrap items-center gap-1 text-xs text-muted">
-          <Link to={`/spaces/${page.spaceId}`} className="hover:text-ink hover:underline">
-            Không gian
-          </Link>
-          {breadcrumbs.map((crumb) => (
-            <React.Fragment key={crumb.id}>
-              <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-              <Link to={`/pages/${crumb.id}`} className="max-w-[140px] truncate hover:text-ink hover:underline">
-                {crumb.title}
-              </Link>
-            </React.Fragment>
-          ))}
-          <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-          <span className="max-w-[180px] truncate font-medium text-ink">{title || page.title}</span>
-        </nav>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Live Presence Avatars */}
-          {presenceUsers.length > 0 && (
-            <div className="flex items-center -space-x-1.5 mr-1" title="Đang xem cùng trang này">
-              {presenceUsers.slice(0, 4).map((u) => (
-                <span
-                  key={u.userId}
-                  title={u.displayName}
-                  className="inline-flex h-6 w-6 items-center justify-center rounded-full border-2 border-bg bg-accent text-[10px] font-semibold text-white"
-                >
-                  {getInitials(u.displayName)}
-                </span>
-              ))}
-            </div>
-          )}
-
-          {/* Save Status Indicator */}
-          <span className="inline-flex items-center gap-1 text-xs text-muted" aria-live="polite">
-            {saveStatus === 'saving' && (
-              <>
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
-                <span>Đang lưu...</span>
-              </>
-            )}
-            {saveStatus === 'saved' && (
-              <>
-                <Check className="h-3.5 w-3.5 text-success" />
-                <span className="text-success">Đã lưu</span>
-              </>
-            )}
-          </span>
-
-          {databaseItem && (
-            <Link
-              to={`/databases/${databaseItem.databaseId}?item=${databaseItem.id}`}
-              className="inline-flex min-h-[36px] sm:min-h-0 items-center rounded-md border border-line bg-surface px-2.5 py-1.5 sm:py-1 text-xs font-medium text-accent hover:bg-accent-soft"
-            >
-              Mở trong Bảng Task
+    <div className="min-h-full pb-12">
+      {/* Warm Stone Editorial Top Ribbon */}
+      <div className="border-b border-line bg-gradient-to-b from-[#f7f7f5] to-[#efefec]/55">
+        <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-8">
+          <nav aria-label="Breadcrumb" className="flex min-w-0 flex-wrap items-center gap-1 text-xs text-muted">
+            <Link to={`/spaces/${page.spaceId}`} className="transition-colors hover:text-ink hover:underline">
+              Không gian
             </Link>
-          )}
+            {breadcrumbs.map((crumb) => (
+              <React.Fragment key={crumb.id}>
+                <ChevronRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+                <Link to={`/pages/${crumb.id}`} className="max-w-[140px] truncate transition-colors hover:text-ink hover:underline">
+                  {crumb.title}
+                </Link>
+              </React.Fragment>
+            ))}
+            <ChevronRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+            <span className="max-w-[180px] truncate font-medium text-ink">{title || page.title}</span>
+          </nav>
 
-          {canWriteRole && (
-            <>
-              <button
-                type="button"
-                onClick={() => duplicateMutation.mutate()}
-                disabled={duplicateMutation.isPending}
-                className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1 rounded-md border border-line bg-bg px-2.5 py-1.5 sm:py-1 text-xs font-medium text-muted hover:bg-surface-hover hover:text-ink disabled:opacity-40"
-              >
-                <Copy className="h-3.5 w-3.5" />
-                <span>Nhân bản</span>
-              </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Live Presence Avatars */}
+            {presenceUsers.length > 0 && (
+              <div className="flex items-center -space-x-1.5 mr-1" title="Đang xem cùng trang này">
+                {presenceUsers.slice(0, 4).map((u) => (
+                  <span
+                    key={u.userId}
+                    title={u.displayName}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-full border-2 border-bg bg-accent text-[10px] font-semibold text-white"
+                  >
+                    {getInitials(u.displayName)}
+                  </span>
+                ))}
+              </div>
+            )}
 
-              <button
-                type="button"
-                onClick={() => lockMutation.mutate(!page.isLocked)}
-                disabled={lockMutation.isPending}
-                className={`inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-md border px-2.5 py-1.5 sm:py-1 text-xs font-medium transition-colors ${
-                  page.isLocked
-                    ? 'border-warning/40 bg-warning-soft text-warning hover:bg-amber-100'
-                    : 'border-line bg-bg text-muted hover:bg-surface-hover hover:text-ink'
-                }`}
-              >
-                {page.isLocked ? <Unlock className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
-                <span>{page.isLocked ? 'Mở khóa' : 'Khóa trang'}</span>
-              </button>
+            {/* Save Status Indicator */}
+            <span className="inline-flex items-center gap-1 text-xs text-muted" aria-live="polite">
+              {saveStatus === 'saving' && (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                  <span>Đang lưu...</span>
+                </>
+              )}
+              {saveStatus === 'saved' && (
+                <>
+                  <Check className="h-3.5 w-3.5 text-success" />
+                  <span className="text-success">Đã lưu</span>
+                </>
+              )}
+            </span>
 
-              <button
-                type="button"
-                aria-label="Xóa"
-                onClick={() => deleteMutation.mutate()}
-                disabled={page.isLocked || deleteMutation.isPending}
-                title={page.isLocked ? 'Mở khóa trang trước khi xóa' : 'Chuyển vào Thùng rác'}
-                className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1 rounded-md border border-line bg-bg px-2.5 py-1.5 sm:py-1 text-xs font-medium text-muted hover:border-danger/40 hover:bg-danger-soft hover:text-danger disabled:opacity-40"
+            {databaseItem && (
+              <Link
+                to={`/databases/${databaseItem.databaseId}?item=${databaseItem.id}`}
+                className="inline-flex min-h-[36px] sm:min-h-0 items-center rounded-md border border-line bg-bg px-2.5 py-1.5 sm:py-1 text-xs font-medium text-accent transition-colors hover:bg-accent-soft"
               >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Xóa</span>
-              </button>
-            </>
-          )}
+                Mở trong Bảng Task
+              </Link>
+            )}
+
+            {canWriteRole && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTemplateSavedNotice(null);
+                    setSaveTemplateOpen(true);
+                  }}
+                  className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1 rounded-md border border-line bg-bg px-2.5 py-1.5 sm:py-1 text-xs font-medium text-muted transition-colors hover:bg-surface-hover hover:text-ink"
+                >
+                  <LayoutTemplate className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  <span>Lưu thành mẫu</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => duplicateMutation.mutate()}
+                  disabled={duplicateMutation.isPending}
+                  className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1 rounded-md border border-line bg-bg px-2.5 py-1.5 sm:py-1 text-xs font-medium text-muted transition-colors hover:bg-surface-hover hover:text-ink disabled:opacity-40"
+                >
+                  <Copy className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  <span>Nhân bản</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => lockMutation.mutate(!page.isLocked)}
+                  disabled={lockMutation.isPending}
+                  className={`inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-md border px-2.5 py-1.5 sm:py-1 text-xs font-medium transition-colors ${
+                    page.isLocked
+                      ? 'border-warning/40 bg-warning-soft text-warning hover:bg-[#f7ead0]'
+                      : 'border-line bg-bg text-muted hover:bg-surface-hover hover:text-ink'
+                  }`}
+                >
+                  {page.isLocked ? <Unlock className="h-3.5 w-3.5" strokeWidth={1.6} /> : <Lock className="h-3.5 w-3.5" strokeWidth={1.6} />}
+                  <span>{page.isLocked ? 'Mở khóa' : 'Khóa trang'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  aria-label="Xóa"
+                  onClick={() => deleteMutation.mutate()}
+                  disabled={page.isLocked || deleteMutation.isPending}
+                  title={page.isLocked ? 'Mở khóa trang trước khi xóa' : 'Chuyển vào Thùng rác'}
+                  className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1 rounded-md border border-line bg-bg px-2.5 py-1.5 sm:py-1 text-xs font-medium text-muted transition-colors hover:border-danger/40 hover:bg-danger-soft hover:text-danger disabled:opacity-40"
+                >
+                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  <span className="hidden sm:inline">Xóa</span>
+                </button>
+              </>
+            )}
+          </div>
         </div>
       </div>
+
+      <div className="mx-auto max-w-3xl px-4 pt-8 sm:px-8">
+        {templateSavedNotice && (
+          <div className="mb-5 flex items-center justify-between gap-2 rounded-lg border border-success/30 bg-success-soft px-4 py-2.5 text-xs font-medium text-success">
+            <span>{templateSavedNotice}</span>
+            <button
+              type="button"
+              onClick={() => setTemplateSavedNotice(null)}
+              aria-label="Đóng thông báo"
+              className="rounded p-0.5 hover:bg-bg/60"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
       {/* Immutability Lock Banner */}
       {page.isLocked && (
@@ -880,6 +918,9 @@ function PageEditorContent({ pageId }: { pageId: string | undefined }) {
 
       {/* Editable Page Title */}
       <div className="mb-6">
+        <div className="mb-3 inline-flex h-10 w-10 items-center justify-center rounded-lg border border-line bg-surface text-muted">
+          {renderNodeIcon(page.icon, 'page', 'h-5 w-5')}
+        </div>
         <textarea
           key={page.id}
           ref={titleTextareaRef}
@@ -900,9 +941,9 @@ function PageEditorContent({ pageId }: { pageId: string | undefined }) {
             scheduleAutoSave();
           }}
           placeholder="Tiêu đề trang..."
-          className="w-full min-w-0 resize-none overflow-hidden bg-transparent text-3xl font-bold leading-tight tracking-tight text-ink placeholder:text-slate-500 focus:outline-none break-words"
+          className="w-full min-w-0 resize-none overflow-hidden bg-transparent text-3xl font-semibold leading-tight tracking-tight text-ink placeholder:text-[#8c8980] focus:outline-none break-words"
         />
-        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted">
+        <div className="mt-2.5 flex flex-wrap items-center gap-2.5 text-xs text-muted tabular-nums">
           <Badge color="slate">Phiên bản v{rowVersion}</Badge>
           <span>Cập nhật: {new Date(page.updatedAt).toLocaleString('vi-VN')}</span>
         </div>
@@ -979,7 +1020,30 @@ function PageEditorContent({ pageId }: { pageId: string | undefined }) {
 
           <label className="flex min-w-0 flex-col gap-1">
             <span className="flex items-center gap-1 font-medium text-muted">
-              <Calendar className="h-3.5 w-3.5" />
+              <Calendar className="h-3.5 w-3.5" strokeWidth={1.6} />
+              Ngày bắt đầu
+            </span>
+            <input
+              type="date"
+              aria-label="Ngày bắt đầu công việc"
+              disabled={isReadOnly || patchTaskPropMutation.isPending}
+              value={extractDateOnlyInput(databaseItem.startDate)}
+              onChange={(e) => {
+                const nextStart = normalizeDateOnlyToIso(e.target.value);
+                if (nextStart && databaseItem.dueDate && Date.parse(nextStart) > Date.parse(databaseItem.dueDate)) {
+                  setDateError('Ngày bắt đầu không thể sau hạn hoàn thành.');
+                  return;
+                }
+                setDateError(null);
+                patchTaskPropMutation.mutate({ startDate: nextStart });
+              }}
+              className="w-full min-w-0 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-xs text-ink tabular-nums focus:border-accent focus:outline-none disabled:opacity-60"
+            />
+          </label>
+
+          <label className="flex min-w-0 flex-col gap-1">
+            <span className="flex items-center gap-1 font-medium text-muted">
+              <Calendar className="h-3.5 w-3.5" strokeWidth={1.6} />
               Hạn hoàn thành
             </span>
             <input
@@ -987,14 +1051,24 @@ function PageEditorContent({ pageId }: { pageId: string | undefined }) {
               aria-label="Hạn hoàn thành công việc"
               disabled={isReadOnly || patchTaskPropMutation.isPending}
               value={extractDateOnlyInput(databaseItem.dueDate)}
-              onChange={(e) =>
-                patchTaskPropMutation.mutate({
-                  dueDate: normalizeDateOnlyToIso(e.target.value)
-                })
-              }
-              className="w-full min-w-0 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none disabled:opacity-60"
+              onChange={(e) => {
+                const nextDue = normalizeDateOnlyToIso(e.target.value);
+                if (nextDue && databaseItem.startDate && Date.parse(databaseItem.startDate) > Date.parse(nextDue)) {
+                  setDateError('Hạn hoàn thành phải từ ngày bắt đầu trở đi.');
+                  return;
+                }
+                setDateError(null);
+                patchTaskPropMutation.mutate({ dueDate: nextDue });
+              }}
+              className="w-full min-w-0 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-xs text-ink tabular-nums focus:border-accent focus:outline-none disabled:opacity-60"
             />
           </label>
+
+          {dateError && (
+            <p role="alert" className="text-xs font-medium text-danger sm:col-span-2 lg:col-span-4">
+              {dateError}
+            </p>
+          )}
 
           {/* Dynamic Custom Properties */}
           {customProps.map((prop) => {
@@ -1190,7 +1264,7 @@ function PageEditorContent({ pageId }: { pageId: string | undefined }) {
       {/* Hosted Databases Section */}
       {hostedDatabases.length > 0 && (
         <section aria-label="Bảng công việc liên kết" className="mb-8 border-t border-line pt-5">
-          <h2 className="mb-3 text-xs font-semibold uppercase tracking-wide text-muted">
+          <h2 className="mb-3 text-xs font-medium text-muted tabular-nums">
             Bảng công việc liên kết ({hostedDatabases.length})
           </h2>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -1198,7 +1272,7 @@ function PageEditorContent({ pageId }: { pageId: string | undefined }) {
               <Link
                 key={db.id}
                 to={`/databases/${db.id}`}
-                className="flex min-w-0 items-center gap-2.5 rounded-lg border border-line bg-surface px-3 py-2.5 text-sm font-medium text-ink hover:border-accent hover:text-accent"
+                className="flex min-w-0 items-center gap-2.5 rounded-lg border border-line bg-surface px-3 py-2.5 text-sm font-medium text-ink transition-colors hover:border-border-ui hover:text-accent"
               >
                 {renderNodeIcon(db.icon, 'database', 'h-4 w-4 shrink-0 text-accent') ?? (
                   <Kanban className="h-4 w-4 shrink-0 text-accent" />
@@ -1214,13 +1288,13 @@ function PageEditorContent({ pageId }: { pageId: string | undefined }) {
       {(!databaseItem || children.length > 0) && (
         <section className="mb-8 border-t border-line pt-5">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-xs font-semibold uppercase tracking-wide text-muted">Trang con ({children.length})</h2>
+            <h2 className="text-xs font-medium text-muted tabular-nums">Trang con ({children.length})</h2>
             {canWriteRole && !databaseItem && (
               <button
                 type="button"
                 onClick={() => createChildMutation.mutate()}
                 disabled={createChildMutation.isPending}
-                className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1 rounded-md px-2 py-1.5 sm:py-1 text-xs font-medium text-accent hover:bg-accent-soft"
+                className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1 rounded-md px-2 py-1.5 sm:py-1 text-xs font-medium text-accent transition-colors hover:bg-accent-soft"
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>Thêm trang con</span>
@@ -1233,7 +1307,7 @@ function PageEditorContent({ pageId }: { pageId: string | undefined }) {
                 <Link
                   key={ch.id}
                   to={`/pages/${ch.id}`}
-                  className="flex min-w-0 items-center gap-2 rounded-lg border border-line bg-surface px-3 py-2 text-sm font-medium text-ink hover:border-accent hover:text-accent"
+                  className="flex min-w-0 items-center gap-2 rounded-lg border border-line bg-surface px-3 py-2 text-sm font-medium text-ink transition-colors hover:border-border-ui hover:text-accent"
                 >
                   {renderNodeIcon(ch.icon, 'page', 'h-4 w-4 shrink-0 text-muted') ?? (
                     <FileText className="h-4 w-4 shrink-0 text-muted" />
@@ -1248,6 +1322,19 @@ function PageEditorContent({ pageId }: { pageId: string | undefined }) {
 
       {/* Threaded Comments */}
       <CommentThread key={page.id} pageId={page.id} />
+
+      <SaveAsTemplateModal
+        open={saveTemplateOpen}
+        kind={databaseItem ? 'task' : 'page'}
+        defaultName={title || page.title}
+        defaultTitle={title || page.title}
+        markdown={tipTapDocToMarkdown(pendingContentRef.current ?? page.contentJson)}
+        defaultStatusKey={databaseItem?.statusKey ?? null}
+        defaultPriorityKey={databaseItem?.priorityKey ?? null}
+        onClose={() => setSaveTemplateOpen(false)}
+        onSaved={(tpl) => setTemplateSavedNotice(`Đã lưu mẫu "${tpl.name}" vào Kho mẫu Workspace.`)}
+      />
+      </div>
     </div>
   );
 }

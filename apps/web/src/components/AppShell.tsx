@@ -18,6 +18,7 @@ import {
   Kanban,
   KeyRound,
   Layers,
+  LayoutTemplate,
   Lock,
   LogOut,
   Menu,
@@ -49,6 +50,7 @@ import {
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { Badge, getInitials } from './Badge';
 import { CommandPalette } from './CommandPalette';
+import { TemplateGalleryModal } from './TemplateGalleryModal';
 
 const LUCIDE_ICON_MAP: Record<string, LucideIcon> = {
   'file-text': FileText,
@@ -282,7 +284,7 @@ export function SpaceFormModal({ open, mode, initialSpace, onClose }: SpaceFormM
       role="dialog"
       aria-modal="true"
       aria-label={mode === 'create' ? 'Tạo không gian (Space) mới' : 'Chỉnh sửa không gian'}
-      className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-900/40 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#2f2d28]/35 p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -383,7 +385,7 @@ export function SpaceFormModal({ open, mode, initialSpace, onClose }: SpaceFormM
 
         {isPrivate && (
           <div className="rounded-lg border border-line bg-surface p-3 space-y-2">
-            <span className="block text-[11px] font-semibold uppercase tracking-wide text-muted">
+            <span className="block text-xs font-medium text-muted">
               Thành viên được phép truy cập
             </span>
             {membersQuery.isLoading ? (
@@ -489,6 +491,7 @@ export function AppShell() {
   const canWrite = session?.role === 'admin' || session?.role === 'member';
   const [expandedPages, setExpandedPages] = useState<Record<string, boolean>>({});
   const [creatingModal, setCreatingModal] = useState<'space' | 'database' | null>(null);
+  const [templateGalleryOpen, setTemplateGalleryOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const [sidebarError, setSidebarError] = useState<string | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
@@ -528,6 +531,7 @@ export function AppShell() {
     onEscape: () => setMobileDrawerOpen(false),
     ignoreEscapeWhen: () =>
       useWorkspaceStore.getState().commandPaletteOpen ||
+      templateGalleryOpen ||
       Boolean(creatingModal || renamingNode || movingNode),
     captureEscape: true
   });
@@ -965,9 +969,9 @@ export function AppShell() {
         <div className="flex items-center justify-between gap-2">
           <Link
             to={effectiveSpaceId ? `/spaces/${effectiveSpaceId}` : '/'}
-            className="flex min-w-0 flex-1 items-center gap-2"
+            className="flex min-w-0 flex-1 items-center gap-2.5"
           >
-            <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent text-xs font-bold text-white">
+            <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-ink text-xs font-semibold text-bg">
               TD
             </span>
             <span className="min-w-0 flex-1">
@@ -977,12 +981,12 @@ export function AppShell() {
               <span className="flex items-center gap-1 text-[11px] text-muted">
                 {wsConnected ? (
                   <>
-                    <Wifi className="h-3 w-3 text-success" />
+                    <Wifi className="h-3 w-3 text-success" strokeWidth={1.6} />
                     <span>Realtime</span>
                   </>
                 ) : (
                   <>
-                    <WifiOff className="h-3 w-3 text-muted" />
+                    <WifiOff className="h-3 w-3 text-muted" strokeWidth={1.6} />
                     <span>Đang nối...</span>
                   </>
                 )}
@@ -1000,9 +1004,9 @@ export function AppShell() {
                   aria-label="Chuyển Workspace"
                   title="Chuyển Workspace"
                   onClick={() => setWsMenuOpen((v) => !v)}
-                  className="inline-flex h-9 w-9 sm:h-8 sm:w-8 items-center justify-center rounded-md text-muted hover:bg-surface-hover hover:text-ink"
+                  className="inline-flex h-9 w-9 sm:h-8 sm:w-8 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-hover hover:text-ink"
                 >
-                  <ChevronsUpDown className="h-4 w-4" />
+                  <ChevronsUpDown className="h-4 w-4" strokeWidth={1.6} />
                 </button>
 
                 {wsMenuOpen && (
@@ -1048,17 +1052,17 @@ export function AppShell() {
               onClick={toggleSidebar}
               aria-label="Thu gọn thanh bên"
               title="Thu gọn Sidebar (Ctrl+\)"
-              className="hidden h-7 w-7 items-center justify-center rounded-md text-muted hover:bg-surface-hover hover:text-ink md:inline-flex"
+              className="hidden h-7 w-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-hover hover:text-ink md:inline-flex"
             >
-              <PanelLeftClose className="h-4 w-4" />
+              <PanelLeftClose className="h-4 w-4" strokeWidth={1.6} />
             </button>
             <button
               type="button"
               onClick={() => setMobileDrawerOpen(false)}
               aria-label="Đóng menu"
-              className="inline-flex h-9 w-9 items-center justify-center rounded-md text-muted hover:bg-surface-hover md:hidden"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-hover md:hidden"
             >
-              <X className="h-4 w-4" />
+              <X className="h-4 w-4" strokeWidth={1.6} />
             </button>
           </div>
         </div>
@@ -1081,36 +1085,47 @@ export function AppShell() {
         </div>
       )}
 
-      {/* Quick Search Button */}
-      <div className="px-3 pt-3">
+      {/* Quick Actions: Search & Template Gallery */}
+      <div className="space-y-1.5 px-3 pt-3">
         <button
           type="button"
           onClick={() => setCommandPaletteOpen(true)}
-          className="flex w-full items-center justify-between rounded-lg border border-line bg-bg px-2.5 py-1.5 text-sm text-muted transition-colors hover:border-border-ui hover:text-ink"
+          className="flex w-full items-center justify-between rounded-md border border-line bg-bg px-2.5 py-1.5 text-sm text-muted transition-colors hover:border-border-ui hover:text-ink"
         >
           <span className="flex items-center gap-2">
-            <Search className="h-3.5 w-3.5" />
+            <Search className="h-3.5 w-3.5" strokeWidth={1.6} />
             <span>Tìm nhanh...</span>
           </span>
-          <kbd className="rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-[10px] text-muted">
-            Ctrl+K
+          <kbd className="rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-[10px] text-muted tabular-nums">
+            Ctrl K
           </kbd>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setTemplateGalleryOpen(true)}
+          className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-sm text-muted transition-colors hover:bg-surface-hover hover:text-ink"
+        >
+          <span className="flex items-center gap-2">
+            <LayoutTemplate className="h-3.5 w-3.5" strokeWidth={1.6} />
+            <span>Kho mẫu</span>
+          </span>
         </button>
       </div>
 
       {/* Space Switcher */}
-      <div className="px-3 pt-3">
-        <div className="mb-1 flex items-center justify-between px-1">
-          <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">Không gian (Space)</span>
+      <div className="px-3 pt-4">
+        <div className="mb-1.5 flex items-center justify-between px-1">
+          <span className="text-xs font-medium text-muted">Không gian (Space)</span>
           {canWrite && (
             <button
               type="button"
               onClick={() => setCreatingModal('space')}
               aria-label="Tạo Space mới"
               title="Tạo Space mới"
-              className="inline-flex h-9 w-9 sm:h-7 sm:w-7 items-center justify-center rounded text-muted hover:bg-surface-hover hover:text-ink"
+              className="inline-flex h-9 w-9 sm:h-7 sm:w-7 items-center justify-center rounded text-muted transition-colors hover:bg-surface-hover hover:text-ink"
             >
-              <Plus className="h-3.5 w-3.5" />
+              <Plus className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>
           )}
         </div>
@@ -1130,7 +1145,7 @@ export function AppShell() {
                 }}
                 className={`inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-md px-2.5 sm:px-2 py-1.5 sm:py-1 text-xs font-medium transition-colors ${
                   sp.id === effectiveSpaceId
-                    ? 'bg-accent text-white'
+                    ? 'bg-ink text-bg'
                     : 'bg-bg text-ink border border-line hover:bg-surface-hover'
                 }`}
               >
@@ -1144,11 +1159,11 @@ export function AppShell() {
       </div>
 
       {/* Scrollable Navigation Tree */}
-      <nav aria-label="Cây tài liệu và bảng task" className="flex-1 overflow-y-auto px-2 py-3 space-y-5">
+      <nav aria-label="Cây tài liệu và bảng task" className="flex-1 overflow-y-auto px-2 py-4 space-y-6">
         {/* Task Databases */}
         <div>
-          <div className="mb-1 flex items-center justify-between px-2">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">Bảng công việc</span>
+          <div className="mb-1.5 flex items-center justify-between px-2">
+            <span className="text-xs font-medium text-muted">Bảng công việc</span>
             {canWrite && effectiveSpaceId && (
               <button
                 type="button"
@@ -1158,9 +1173,9 @@ export function AppShell() {
                 }}
                 aria-label="Tạo bảng Task mới"
                 title="Tạo bảng Task mới"
-                className="inline-flex h-9 w-9 sm:h-7 sm:w-7 items-center justify-center rounded text-muted hover:bg-surface-hover hover:text-ink"
+                className="inline-flex h-9 w-9 sm:h-7 sm:w-7 items-center justify-center rounded text-muted transition-colors hover:bg-surface-hover hover:text-ink"
               >
-                <Plus className="h-3.5 w-3.5" />
+                <Plus className="h-3.5 w-3.5" strokeWidth={1.6} />
               </button>
             )}
           </div>
@@ -1189,8 +1204,8 @@ export function AppShell() {
 
         {/* Hierarchical Pages */}
         <div>
-          <div className="mb-1 flex items-center justify-between px-2">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">Tài liệu</span>
+          <div className="mb-1.5 flex items-center justify-between px-2">
+            <span className="text-xs font-medium text-muted">Tài liệu</span>
             {canWrite && effectiveSpaceId && (
               <button
                 type="button"
@@ -1248,7 +1263,7 @@ export function AppShell() {
       {session && (
         <div className="flex items-center justify-between gap-2 border-t border-line px-3 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
-            <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-slate-200 text-xs font-semibold text-ink">
+            <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#e8e7e3] text-xs font-semibold text-ink">
               {getInitials(session.user.displayName)}
             </span>
             <div className="min-w-0">
@@ -1263,9 +1278,9 @@ export function AppShell() {
             onClick={handleLogout}
             aria-label="Đăng xuất"
             title="Đăng xuất"
-            className="inline-flex h-9 w-9 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-md text-muted hover:bg-surface-hover hover:text-danger"
+            className="inline-flex h-9 w-9 sm:h-8 sm:w-8 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-hover hover:text-danger"
           >
-            <LogOut className="h-4 w-4" />
+            <LogOut className="h-4 w-4" strokeWidth={1.6} />
           </button>
         </div>
       )}
@@ -1288,7 +1303,7 @@ export function AppShell() {
             if (e.target === e.currentTarget) setMobileDrawerOpen(false);
           }}
         >
-          <div className="fixed inset-0 bg-slate-900/40" aria-hidden="true" onClick={() => setMobileDrawerOpen(false)} />
+          <div className="fixed inset-0 bg-[#2f2d28]/35" aria-hidden="true" onClick={() => setMobileDrawerOpen(false)} />
           <aside ref={mobileDrawerRef} className="relative z-50 h-full w-72 max-w-[85vw]">
             {sidebarContent}
           </aside>
@@ -1304,9 +1319,9 @@ export function AppShell() {
               type="button"
               onClick={() => setMobileDrawerOpen(true)}
               aria-label="Mở menu điều hướng"
-              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-md text-muted hover:bg-surface-hover md:hidden"
+              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-hover md:hidden"
             >
-              <Menu className="h-5 w-5" />
+              <Menu className="h-5 w-5" strokeWidth={1.6} />
             </button>
             {!sidebarOpen && (
               <button
@@ -1314,9 +1329,12 @@ export function AppShell() {
                 onClick={toggleSidebar}
                 aria-label="Mở thanh bên"
                 title="Mở Sidebar (Ctrl+\)"
-                className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-md text-muted hover:bg-surface-hover md:inline-flex"
+                className="hidden h-8 shrink-0 items-center gap-1.5 rounded-md px-2 text-muted transition-colors hover:bg-surface-hover hover:text-ink md:inline-flex"
               >
-                <PanelLeftOpen className="h-4 w-4" />
+                <PanelLeftOpen className="h-4 w-4" strokeWidth={1.6} />
+                <kbd className="rounded border border-line bg-surface px-1 py-0.5 font-mono text-[10px] text-muted">
+                  Ctrl \
+                </kbd>
               </button>
             )}
             <span className="truncate text-sm font-medium text-muted">
@@ -1327,11 +1345,11 @@ export function AppShell() {
           <button
             type="button"
             onClick={() => setCommandPaletteOpen(true)}
-            className="inline-flex min-h-[36px] sm:min-h-0 shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 py-1.5 text-xs font-medium text-muted hover:text-ink"
+            className="inline-flex min-h-[36px] sm:min-h-0 shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 py-1.5 text-xs font-medium text-muted transition-colors hover:border-border-ui hover:text-ink"
           >
-            <Search className="h-3.5 w-3.5" />
+            <Search className="h-3.5 w-3.5" strokeWidth={1.6} />
             <span className="hidden sm:inline">Tìm kiếm</span>
-            <kbd className="font-mono text-[10px]">Ctrl+K</kbd>
+            <kbd className="font-mono text-[10px]">Ctrl K</kbd>
           </button>
         </header>
 
@@ -1433,7 +1451,7 @@ export function AppShell() {
           role="dialog"
           aria-modal="true"
           aria-label="Tạo bảng công việc mới"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-900/40 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#2f2d28]/35 p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) {
               setCreatingModal(null);
@@ -1502,7 +1520,7 @@ export function AppShell() {
           role="dialog"
           aria-modal="true"
           aria-label="Đổi tên trang"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-900/40 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#2f2d28]/35 p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) {
               setRenamingNode(null);
@@ -1571,7 +1589,7 @@ export function AppShell() {
           role="dialog"
           aria-modal="true"
           aria-label="Di chuyển trang"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-900/40 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#2f2d28]/35 p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) {
               setMovingNode(null);
@@ -1670,6 +1688,12 @@ export function AppShell() {
       )}
 
       <CommandPalette />
+
+      <TemplateGalleryModal
+        open={templateGalleryOpen}
+        defaultSpaceId={effectiveSpaceId}
+        onClose={() => setTemplateGalleryOpen(false)}
+      />
     </div>
   );
 }

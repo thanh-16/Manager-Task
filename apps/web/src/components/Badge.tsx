@@ -3,12 +3,12 @@ import React from 'react';
 export type BadgeColor = 'slate' | 'blue' | 'amber' | 'purple' | 'emerald' | 'rose';
 
 const COLOR_STYLES: Record<BadgeColor, string> = {
-  slate: 'bg-slate-100 text-slate-700 border-slate-300',
-  blue: 'bg-blue-50 text-blue-800 border-blue-200',
-  amber: 'bg-amber-50 text-amber-800 border-amber-200',
-  purple: 'bg-purple-50 text-purple-800 border-purple-200',
-  emerald: 'bg-emerald-50 text-emerald-800 border-emerald-200',
-  rose: 'bg-rose-50 text-rose-800 border-rose-200'
+  slate: 'bg-[#f1efe9] text-[#4c4a44] border-[#e2dfd7]',
+  blue: 'bg-[#e8f2fc] text-[#175ea8] border-[#cfe3f7]',
+  amber: 'bg-[#faf1df] text-[#8a4d0e] border-[#edd9b4]',
+  purple: 'bg-[#f3eefc] text-[#5e349c] border-[#dfd4f5]',
+  emerald: 'bg-[#e8f5ee] text-[#15663d] border-[#cae6d6]',
+  rose: 'bg-[#fceeed] text-[#a92f25] border-[#f4d2cf]'
 };
 
 export function Badge({
@@ -23,7 +23,7 @@ export function Badge({
   const colorStyle = COLOR_STYLES[color] ?? COLOR_STYLES.slate;
   return (
     <span
-      className={`inline-flex whitespace-nowrap shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium leading-tight ${colorStyle} ${className}`}
+      className={`inline-flex whitespace-nowrap shrink-0 items-center gap-1 rounded border px-2 py-0.5 text-xs font-medium leading-tight ${colorStyle} ${className}`}
     >
       {children}
     </span>

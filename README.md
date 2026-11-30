@@ -5,10 +5,11 @@
 ## Tính Năng Chính
 - **Xác thực nội bộ & RBAC 3 cấp (`Admin / Member / Viewer`)**: JWT (`HttpOnly Cookie` + `Bearer`), xác thực thành viên trực tiếp từ PostgreSQL, thu hồi phiên qua `token_version`, cô lập dữ liệu theo workspace và Private Space (`space_members`).
 - **Tài liệu phân cấp & Block Editor (TipTap)**: Cây trang lồng nhau nhiều cấp trong Space, thu gọn Sidebar (`Ctrl+\`), Slash Command Menu (`/`), Heading/Checklist/Code Block/Callout, tự động lưu có kiểm soát xung đột phiên bản (`row_version` -> `409 Conflict`), khóa trang chống sửa nhầm (`is_locked` -> `403`), Thùng rác & Khôi phục.
-- **Task Database 3 chế độ xem (`Kanban Board / Table / List`)**: Kéo thả thẻ Kanban cập nhật `O(1)` bằng Fractional Indexing (`COLLATE "C"`), lọc/sắp xếp an toàn, mỗi Task gắn 1-to-1 với 1 Page đầy đủ mở dạng **Side-Peek Drawer** kèm **Comments & Resolve**.
+- **Task Database 4 chế độ xem (`Kanban Board / Table / List / Timeline Gantt`)**: Kéo thả thẻ Kanban cập nhật `O(1)` bằng Fractional Indexing (`COLLATE "C"`), chế độ **Timeline Gantt** theo trục `start_date -> due_date` (zoom Tuần/Tháng/Quý, vạch Hôm nay, đặt lịch nhanh), lọc/sắp xếp an toàn, mỗi Task gắn 1-to-1 với 1 Page mở dạng **Side-Peek Drawer** kèm **Comments & Resolve**.
+- **Kho Template mẫu (Notion-style Templates)**: 6 mẫu dựng sẵn (*Sprint Spec, Meeting Notes, RFC/ADR, Retrospective, Bug Report, Feature Task*) + lưu trang/task bất kỳ thành mẫu riêng của workspace trong bảng 3NF `templates`, xem trước nội dung và áp dụng 1-click.
 - **Tìm kiếm tức thì (`Ctrl+K` / `Ctrl+P`)**: PostgreSQL `tsvector` GENERATED + chỉ mục GIN và trigram không dấu tiếng Việt (`pg_trgm` + `unaccent`) trên cả tài liệu, bảng và task.
-- **Realtime WebSocket (`/ws`)**: Đồng bộ tức thì kéo thẻ Kanban, task mới từ Antigravity, cây trang, bình luận và Presence avatar đang xem cùng trang.
-- **Antigravity Agent Push API (`/api/v1/agent/*`)**: Tạo API Key phân quyền theo scope (`tasks:read/write`, `pages:read/write`, `comments:write`), lưu băm `SHA-256` so sánh `timingSafeEqual`, hỗ trợ `Idempotency-Key` xác định chống trùng lặp khi retry.
+- **Realtime WebSocket (`/ws`)**: Đồng bộ tức thì kéo thẻ Kanban, task mới từ AI Agent/MCP, cây trang, bình luận và Presence avatar đang xem cùng trang.
+- **Dual MCP Server (Local Stdio `@teamdesk/mcp` + Remote Streamable HTTP `/mcp`) & Agent Push API (`/api/v1/agent/*`)**: Kết nối trực tiếp **Antigravity / Cursor / Claude Desktop** qua 11 MCP tools phân quyền scope (`tasks:read/write`, `pages:read/write`, `comments:write`), xác thực API Key băm `SHA-256` (`timingSafeEqual`), hỗ trợ `Idempotency-Key` chống trùng lặp.
 
 ## Khởi Chạy Nhanh Từ Clean Clone (Local Dev)
 
@@ -86,6 +87,46 @@ node scripts/agent_push_task.mjs `
 ```
 
 > Lưu ý: Cờ `--markdown` giữ nguyên chuỗi literal (không phá đường dẫn Windows hay code block). Với đặc tả nhiều dòng, dùng `--markdown-file <path>` (hoặc bật `--unescape-newlines` nếu thực sự muốn chuyển `\n`).
+
+## Kết Nối TeamDesk MCP Server (Antigravity / Cursor / Claude Desktop)
+
+TeamDesk hỗ trợ đồng thời **2 giao thức MCP** dùng chung bộ **11 tools** (`teamdesk_list_spaces`, `teamdesk_list_databases`, `teamdesk_list_tasks`, `teamdesk_create_task`, `teamdesk_update_task`, `teamdesk_list_pages`, `teamdesk_get_page`, `teamdesk_create_page`, `teamdesk_update_page`, `teamdesk_add_comment`, `teamdesk_list_templates`):
+
+### Cách A — Remote Streamable HTTP (`/mcp` trên Render)
+1. Vào **Team & Agent Keys** (`/settings/integrations`) -> tạo API Key mới (`tdk_...`).
+2. Cấu hình trong MCP client (`~/.gemini/config/mcp_config.json` hoặc Cursor):
+```json
+{
+  "mcpServers": {
+    "teamdesk": {
+      "url": "https://teamdesk-workspace.onrender.com/mcp",
+      "headers": {
+        "X-API-Key": "${env:TEAMDESK_AGENT_API_KEY}"
+      }
+    }
+  }
+}
+```
+
+### Cách B — Local Stdio MCP (`packages/mcp` dùng `@modelcontextprotocol/sdk`)
+```bash
+npm run build -w packages/shared
+npm run build -w packages/mcp
+```
+```json
+{
+  "mcpServers": {
+    "teamdesk": {
+      "command": "node",
+      "args": ["<DUONG_DAN_TUYET_DOI>/packages/mcp/dist/index.js"],
+      "env": {
+        "TEAMDESK_API_URL": "https://teamdesk-workspace.onrender.com",
+        "TEAMDESK_AGENT_API_KEY": "${env:TEAMDESK_AGENT_API_KEY}"
+      }
+    }
+  }
+}
+```
 
 ## Triển Khai Miễn Phí Lên Web (Render Free + Neon Free PostgreSQL)
 

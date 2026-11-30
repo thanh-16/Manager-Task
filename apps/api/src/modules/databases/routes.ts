@@ -65,7 +65,10 @@ interface OptionConfig {
   options?: Array<{ key: string; label: string; color: string }>;
 }
 
-export function parseValidDueDate(value: string | null | undefined): Date | null | undefined {
+export function parseValidIsoTimestamp(
+  value: string | null | undefined,
+  fieldName: string
+): Date | null | undefined {
   if (value === undefined) return undefined;
   if (value === null) return null;
 
@@ -74,9 +77,9 @@ export function parseValidDueDate(value: string | null | undefined): Date | null
     throw new AppError({
       status: 422,
       title: 'Validation Failed',
-      detail: 'dueDate must be a valid ISO-8601 timestamp with UTC year between 0001 and 9999.',
+      detail: `${fieldName} must be a valid ISO-8601 timestamp with UTC year between 0001 and 9999.`,
       errorCode: 'VALIDATION_ERROR',
-      errors: { dueDate: ['dueDate must be a valid ISO-8601 timestamp between years 0001 and 9999.'] }
+      errors: { [fieldName]: [`${fieldName} must be a valid ISO-8601 timestamp between years 0001 and 9999.`] }
     });
   }
 
@@ -85,9 +88,9 @@ export function parseValidDueDate(value: string | null | undefined): Date | null
     throw new AppError({
       status: 422,
       title: 'Validation Failed',
-      detail: 'dueDate must be a valid ISO-8601 timestamp with UTC year between 0001 and 9999.',
+      detail: `${fieldName} must be a valid ISO-8601 timestamp with UTC year between 0001 and 9999.`,
       errorCode: 'VALIDATION_ERROR',
-      errors: { dueDate: ['dueDate must have a UTC year between 0001 and 9999.'] }
+      errors: { [fieldName]: [`${fieldName} must have a UTC year between 0001 and 9999.`] }
     });
   }
 
@@ -96,9 +99,9 @@ export function parseValidDueDate(value: string | null | undefined): Date | null
     throw new AppError({
       status: 422,
       title: 'Validation Failed',
-      detail: 'dueDate must be a valid ISO-8601 timestamp with UTC year between 0001 and 9999.',
+      detail: `${fieldName} must be a valid ISO-8601 timestamp with UTC year between 0001 and 9999.`,
       errorCode: 'VALIDATION_ERROR',
-      errors: { dueDate: ['dueDate is not a valid timestamp.'] }
+      errors: { [fieldName]: [`${fieldName} is not a valid timestamp.`] }
     });
   }
 
@@ -108,13 +111,29 @@ export function parseValidDueDate(value: string | null | undefined): Date | null
     throw new AppError({
       status: 422,
       title: 'Validation Failed',
-      detail: 'dueDate must be a valid ISO-8601 timestamp with UTC year between 0001 and 9999.',
+      detail: `${fieldName} must be a valid ISO-8601 timestamp with UTC year between 0001 and 9999.`,
       errorCode: 'VALIDATION_ERROR',
-      errors: { dueDate: ['dueDate must have a UTC year between 0001 and 9999.'] }
+      errors: { [fieldName]: [`${fieldName} must have a UTC year between 0001 and 9999.`] }
     });
   }
 
   return parsedDate;
+}
+
+export function parseValidDueDate(value: string | null | undefined): Date | null | undefined {
+  return parseValidIsoTimestamp(value, 'dueDate');
+}
+
+export function assertValidDateOrder(startDate: Date | null, dueDate: Date | null): void {
+  if (startDate && dueDate && startDate.getTime() > dueDate.getTime()) {
+    throw new AppError({
+      status: 422,
+      title: 'Validation Failed',
+      detail: 'dueDate must be on or after startDate.',
+      errorCode: 'VALIDATION_ERROR',
+      errors: { dueDate: ['dueDate must be on or after startDate.'] }
+    });
+  }
 }
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -123,9 +142,9 @@ const STRICT_UTC_CURSOR_TIMESTAMP_REGEX =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?Z$/;
 const OPTION_PROPERTY_TYPES = new Set<DatabasePropertyType>(['status', 'select', 'multi_select']);
 
-type SortByField = 'position' | 'title' | 'dueDate' | 'updatedAt' | 'priority';
+type SortByField = 'position' | 'title' | 'startDate' | 'dueDate' | 'updatedAt' | 'priority';
 type SortDir = 'asc' | 'desc';
-const ALLOWED_SORT_BY_FIELDS = new Set<SortByField>(['position', 'title', 'dueDate', 'updatedAt', 'priority']);
+const ALLOWED_SORT_BY_FIELDS = new Set<SortByField>(['position', 'title', 'startDate', 'dueDate', 'updatedAt', 'priority']);
 
 function isValidStrictUtcCursorTimestamp(value: string): boolean {
   const match = STRICT_UTC_CURSOR_TIMESTAMP_REGEX.exec(value);
@@ -873,6 +892,7 @@ function encodeCursor(
     id: string;
     position: string;
     title: string;
+    startDateCursor: string | null;
     dueDateCursor: string | null;
     updatedAtCursor: string;
     priorityKey: string;
@@ -884,6 +904,9 @@ function encodeCursor(
   switch (sortBy) {
     case 'title':
       val = row.title;
+      break;
+    case 'startDate':
+      val = row.startDateCursor;
       break;
     case 'dueDate':
       val = row.dueDateCursor;
@@ -961,7 +984,7 @@ function decodeAndValidateCursor(
     });
   }
 
-  if (expectedSortBy === 'dueDate') {
+  if (expectedSortBy === 'dueDate' || expectedSortBy === 'startDate') {
     if (obj.val !== null && (typeof obj.val !== 'string' || !isValidStrictUtcCursorTimestamp(obj.val))) {
       throw new AppError({
         status: 400,
@@ -1025,6 +1048,17 @@ function buildCursorCondition(cursor: DatabaseCursorPayload, priorityOptionKeys?
       return isDesc
         ? sql`(${databaseItems.updatedAt} < ${iso}::timestamptz OR (${databaseItems.updatedAt} = ${iso}::timestamptz AND ${databaseItems.id} < ${cursor.id}))`
         : sql`(${databaseItems.updatedAt} > ${iso}::timestamptz OR (${databaseItems.updatedAt} = ${iso}::timestamptz AND ${databaseItems.id} > ${cursor.id}))`;
+    }
+    case 'startDate': {
+      if (cursor.val === null) {
+        return isDesc
+          ? sql`(${databaseItems.startDate} IS NULL AND ${databaseItems.id} < ${cursor.id})`
+          : sql`(${databaseItems.startDate} IS NULL AND ${databaseItems.id} > ${cursor.id})`;
+      }
+      const iso = cursor.val as string;
+      return isDesc
+        ? sql`(${databaseItems.startDate} < ${iso}::timestamptz OR (${databaseItems.startDate} = ${iso}::timestamptz AND ${databaseItems.id} < ${cursor.id}) OR ${databaseItems.startDate} IS NULL)`
+        : sql`(${databaseItems.startDate} > ${iso}::timestamptz OR (${databaseItems.startDate} = ${iso}::timestamptz AND ${databaseItems.id} > ${cursor.id}) OR ${databaseItems.startDate} IS NULL)`;
     }
     case 'dueDate': {
       if (cursor.val === null) {
@@ -1243,6 +1277,8 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
         assigneeId: databaseItems.assigneeId,
         assigneeName: users.displayName,
         assigneeEmail: users.email,
+        startDate: databaseItems.startDate,
+        startDateCursor: sql<string | null>`CASE WHEN ${databaseItems.startDate} IS NULL THEN NULL ELSE to_char(${databaseItems.startDate} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END`,
         dueDate: databaseItems.dueDate,
         dueDateCursor: sql<string | null>`CASE WHEN ${databaseItems.dueDate} IS NULL THEN NULL ELSE to_char(${databaseItems.dueDate} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END`,
         position: databaseItems.position,
@@ -1289,6 +1325,7 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
       assignee: item.assigneeId
         ? { id: item.assigneeId, displayName: item.assigneeName ?? '', email: item.assigneeEmail ?? '' }
         : null,
+      startDate: item.startDate ? item.startDate.toISOString() : null,
       dueDate: item.dueDate,
       position: item.position,
       rowVersion: item.rowVersion,
@@ -2540,6 +2577,8 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
       'priorityKey',
       'assignee',
       'assigneeId',
+      'start_date',
+      'startDate',
       'due_date',
       'dueDate',
       'updatedAt',
@@ -2805,7 +2844,7 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
         throw new AppError({
           status: 400,
           title: 'Invalid Sort Field',
-          detail: "sortBy must be one of 'position', 'title', 'updatedAt', 'dueDate', or 'priority'.",
+          detail: "sortBy must be one of 'position', 'title', 'updatedAt', 'startDate', 'dueDate', or 'priority'.",
           errorCode: 'INVALID_SORT_BY'
         });
       }
@@ -2909,6 +2948,10 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
       switch (sortBy) {
         case 'title':
           return sortDir === 'desc' ? desc(pages.title) : asc(pages.title);
+        case 'startDate':
+          return sortDir === 'desc'
+            ? sql`${databaseItems.startDate} DESC NULLS LAST`
+            : sql`${databaseItems.startDate} ASC NULLS LAST`;
         case 'dueDate':
           return sortDir === 'desc'
             ? sql`${databaseItems.dueDate} DESC NULLS LAST`
@@ -2941,6 +2984,8 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
         assigneeId: databaseItems.assigneeId,
         assigneeName: users.displayName,
         assigneeEmail: users.email,
+        startDate: databaseItems.startDate,
+        startDateCursor: sql<string | null>`CASE WHEN ${databaseItems.startDate} IS NULL THEN NULL ELSE to_char(${databaseItems.startDate} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END`,
         dueDate: databaseItems.dueDate,
         dueDateCursor: sql<string | null>`CASE WHEN ${databaseItems.dueDate} IS NULL THEN NULL ELSE to_char(${databaseItems.dueDate} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END`,
         position: databaseItems.position,
@@ -3008,6 +3053,7 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
       assignee: item.assigneeId
         ? { id: item.assigneeId, displayName: item.assigneeName ?? '', email: item.assigneeEmail ?? '' }
         : null,
+      startDate: item.startDate ? item.startDate.toISOString() : null,
       dueDate: item.dueDate,
       position: item.position,
       rowVersion: item.rowVersion,
@@ -3035,7 +3081,9 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
     const auth = getAuth(c);
     const databaseId = assertUuid(c.req.param('databaseId'), 'databaseId');
     const body = await parseItemBodyWithProtoGuard(c, CreateDatabaseItemSchema);
+    const parsedStartDate = parseValidIsoTimestamp(body.startDate, 'startDate');
     const parsedDueDate = parseValidDueDate(body.dueDate);
+    assertValidDateOrder(parsedStartDate ?? null, parsedDueDate ?? null);
 
     const doc = body.markdown
       ? safeMarkdownToTipTapDoc(body.markdown)
@@ -3116,6 +3164,7 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
           statusKey: body.statusKey,
           priorityKey: body.priorityKey,
           assigneeId: body.assigneeId ?? null,
+          startDate: parsedStartDate ?? null,
           dueDate: parsedDueDate ?? null,
           position
         })
@@ -3170,6 +3219,7 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
         statusKey: databaseItems.statusKey,
         priorityKey: databaseItems.priorityKey,
         assigneeId: databaseItems.assigneeId,
+        startDate: databaseItems.startDate,
         dueDate: databaseItems.dueDate,
         position: databaseItems.position,
         rowVersion: databaseItems.rowVersion,
@@ -3229,6 +3279,7 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
         assignee: item.assigneeId
           ? { id: item.assigneeId, displayName: item.assigneeName ?? '', email: item.assigneeEmail ?? '' }
           : null,
+        startDate: item.startDate ? item.startDate.toISOString() : null,
         dueDate: item.dueDate,
         position: item.position,
         rowVersion: item.rowVersion,
@@ -3247,7 +3298,9 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
     const databaseId = assertUuid(c.req.param('databaseId'), 'databaseId');
     const itemId = assertUuid(c.req.param('itemId'), 'itemId');
     const body = await parseItemBodyWithProtoGuard(c, UpdateDatabaseItemSchema);
+    const parsedStartDate = parseValidIsoTimestamp(body.startDate, 'startDate');
     const parsedDueDate = parseValidDueDate(body.dueDate);
+    assertValidDateOrder(parsedStartDate ?? null, parsedDueDate ?? null);
 
     const now = new Date();
     const clientId = extractClientId(c);
@@ -3292,6 +3345,8 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
           id: databaseItems.id,
           pageId: databaseItems.pageId,
           statusKey: databaseItems.statusKey,
+          startDate: databaseItems.startDate,
+          dueDate: databaseItems.dueDate,
           rowVersion: databaseItems.rowVersion
         })
         .from(databaseItems)
@@ -3324,6 +3379,11 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
           meta: { currentRowVersion: lockedItem.rowVersion }
         });
       }
+
+      // Enforce effective startDate <= dueDate against locked existing row BEFORE any rebalance or UPDATE
+      const nextStartDate = body.startDate !== undefined ? (parsedStartDate ?? null) : lockedItem.startDate;
+      const nextDueDate = body.dueDate !== undefined ? (parsedDueDate ?? null) : lockedItem.dueDate;
+      assertValidDateOrder(nextStartDate, nextDueDate);
 
       // Fast pre-check of page lock status (re-verified under Level 10 FOR UPDATE below) so locked pages never trigger rebalance writes
       const peekPageRows = await tx
@@ -3406,6 +3466,7 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
       }
       if (body.priorityKey !== undefined) itemPatch.priorityKey = body.priorityKey;
       if (body.assigneeId !== undefined) itemPatch.assigneeId = body.assigneeId;
+      if (body.startDate !== undefined) itemPatch.startDate = parsedStartDate ?? null;
       if (body.dueDate !== undefined) itemPatch.dueDate = parsedDueDate ?? null;
 
       // Level 10: Lock backing page FOR UPDATE AFTER all Level 9 database_items locks/rebalance complete

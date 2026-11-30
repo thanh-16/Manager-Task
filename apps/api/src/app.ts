@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
+import { AgentRateLimiter, type TrustedMcpDispatchContext } from './lib/agentRateLimit.js';
 import { problemResponse } from './lib/errors.js';
 import { createStaticSpaMiddleware } from './lib/staticSpa.js';
 import { csrfOriginGuard } from './middleware/auth.js';
@@ -10,9 +11,11 @@ import { createAuthRouter } from './modules/auth/routes.js';
 import { createCommentsRouter } from './modules/comments/routes.js';
 import { createDatabasesRouter } from './modules/databases/routes.js';
 import { createIntegrationsRouter } from './modules/integrations/routes.js';
+import { createMcpRouter } from './modules/mcp/routes.js';
 import { createPagesRouter } from './modules/pages/routes.js';
 import { createSearchRouter } from './modules/search/routes.js';
 import { createSpacesRouter } from './modules/spaces/routes.js';
+import { createTemplatesRouter } from './modules/templates/routes.js';
 import { buildOpenApiSpec } from './openapi.js';
 import type { AppDeps, AppEnv } from './types.js';
 
@@ -41,8 +44,17 @@ export function createApp(deps: AppDeps, options?: AppMountOptions): Hono<AppEnv
       },
       credentials: true,
       allowMethods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
-      allowHeaders: ['Content-Type', 'Authorization', 'X-API-Key', 'Idempotency-Key', 'X-Trace-Id', 'X-Client-Id'],
-      exposeHeaders: ['X-Trace-Id', 'Retry-After', 'X-Idempotency-Replayed']
+      allowHeaders: [
+        'Content-Type',
+        'Authorization',
+        'X-API-Key',
+        'Idempotency-Key',
+        'X-Trace-Id',
+        'X-Client-Id',
+        'Mcp-Session-Id',
+        'MCP-Protocol-Version'
+      ],
+      exposeHeaders: ['X-Trace-Id', 'Retry-After', 'X-Idempotency-Replayed', 'Mcp-Session-Id', 'MCP-Protocol-Version']
     })
   );
 
@@ -97,15 +109,23 @@ export function createApp(deps: AppDeps, options?: AppMountOptions): Hono<AppEnv
     });
   }
 
-  // Core v1 API Routes
+  // Core v1 API Routes (share one rateLimiter + trusted dispatch WeakMap across /api/v1/agent/* and /mcp)
+  const agentRateLimiter = new AgentRateLimiter(deps.config.agentMaxPerMinute ?? 120);
+  const trustedMcpDispatches = new WeakMap<Request, TrustedMcpDispatchContext>();
+  const agentRouter = createAgentRouter(deps, {
+    rateLimiter: agentRateLimiter,
+    trustedMcpDispatches
+  });
   app.route('/api/v1', createAuthRouter(deps));
   app.route('/api/v1', createSpacesRouter(deps));
   app.route('/api/v1', createPagesRouter(deps));
   app.route('/api/v1', createDatabasesRouter(deps));
+  app.route('/api/v1', createTemplatesRouter(deps));
   app.route('/api/v1', createSearchRouter(deps));
   app.route('/api/v1', createCommentsRouter(deps));
   app.route('/api/v1', createIntegrationsRouter(deps));
-  app.route('/api/v1', createAgentRouter(deps));
+  app.route('/api/v1', agentRouter);
+  app.route('/mcp', createMcpRouter(deps, agentRouter, { rateLimiter: agentRateLimiter, trustedMcpDispatches }));
 
   if (options?.extraV1Routers) {
     for (const extra of options.extraV1Routers) {

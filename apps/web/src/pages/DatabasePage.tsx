@@ -5,11 +5,13 @@ import {
   ArrowDown,
   ArrowUp,
   Calendar,
+  CalendarRange,
   ChevronLeft,
   ChevronRight,
   Edit3,
   Filter,
   Kanban,
+  LayoutTemplate,
   List,
   Lock,
   MessageSquare,
@@ -33,12 +35,15 @@ import {
   type CustomValuesMap,
   type DatabasePropertyType,
   type DatabaseViewFilter,
-  type DatabaseViewSort
+  type DatabaseViewSort,
+  type DatabaseViewType
 } from '@teamdesk/shared';
 import { renderNodeIcon } from '../components/AppShell';
 import { Badge, getInitials } from '../components/Badge';
 import { KanbanBoard, type KanbanMovePayload } from '../components/KanbanBoard';
 import { SidePeekDrawer, extractCustomValuesMap } from '../components/SidePeekDrawer';
+import { TemplateGalleryModal } from '../components/TemplateGalleryModal';
+import { TimelineView } from '../components/TimelineView';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import {
   ApiClientError,
@@ -270,7 +275,7 @@ export function DatabasePage() {
   const setActiveSpaceId = useWorkspaceStore((s) => s.setActiveSpaceId);
   const canWrite = session?.role === 'admin' || session?.role === 'member';
 
-  const [activeView, setActiveView] = useState<'board' | 'table' | 'list'>('board');
+  const [activeView, setActiveView] = useState<DatabaseViewType>('board');
   const [searchText, setSearchText] = useState('');
   const [debouncedSearchText, setDebouncedSearchText] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
@@ -286,6 +291,7 @@ export function DatabasePage() {
   const [pendingItemIds, setPendingItemIds] = useState<Set<string>>(() => new Set());
   const [editingTitleItemId, setEditingTitleItemId] = useState<string | null>(null);
   const [editingTitleDraft, setEditingTitleDraft] = useState('');
+  const [showTemplateGallery, setShowTemplateGallery] = useState(false);
 
   // Create Task modal state
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -294,13 +300,15 @@ export function DatabasePage() {
   const [newTaskStatus, setNewTaskStatus] = useState('todo');
   const [newTaskPriority, setNewTaskPriority] = useState('medium');
   const [newTaskAssignee, setNewTaskAssignee] = useState('');
+  const [newTaskStartDate, setNewTaskStartDate] = useState('');
+  const [newTaskDueDate, setNewTaskDueDate] = useState('');
   const [newTaskMarkdown, setNewTaskMarkdown] = useState('');
 
   // Create View modal state & delete confirmation
   const [showCreateViewModal, setShowCreateViewModal] = useState(false);
   const [viewModalError, setViewModalError] = useState<string | null>(null);
   const [newViewName, setNewViewName] = useState('');
-  const [newViewType, setNewViewType] = useState<'board' | 'table' | 'list'>('table');
+  const [newViewType, setNewViewType] = useState<DatabaseViewType>('table');
   const [confirmDeleteView, setConfirmDeleteView] = useState<DatabaseViewDto | null>(null);
 
   // Properties CRUD modal state & options editor
@@ -419,7 +427,13 @@ export function DatabasePage() {
       setPriorityFilter(typeof prFilter === 'string' ? prFilter : '');
       setAssigneeFilter(typeof asFilter === 'string' ? asFilter : '');
       const firstSort = view.sortsJson?.[0];
-      const nextSortBy = firstSort?.propertyKey || 'position';
+      const allowedSortKeys = new Set(['position', 'title', 'startDate', 'dueDate', 'updatedAt', 'priority']);
+      const rawSortKey = firstSort?.propertyKey === 'start_date'
+        ? 'startDate'
+        : firstSort?.propertyKey === 'due_date'
+          ? 'dueDate'
+          : firstSort?.propertyKey;
+      const nextSortBy = rawSortKey && allowedSortKeys.has(rawSortKey) ? rawSortKey : 'position';
       setSortBy(nextSortBy);
       setSortDir(firstSort?.direction ?? getDefaultSortDir(nextSortBy));
       resetPagination();
@@ -547,6 +561,8 @@ export function DatabasePage() {
       statusKey: string;
       priorityKey?: string;
       assigneeId?: string | null;
+      startDate?: string | null;
+      dueDate?: string | null;
       markdown?: string;
     }) =>
       api.createDatabaseItem(databaseId!, {
@@ -632,6 +648,7 @@ export function DatabasePage() {
       statusKey?: string;
       priorityKey?: string;
       assigneeId?: string | null;
+      startDate?: string | null;
       dueDate?: string | null;
       customValues?: CustomValuesMap;
     }) => {
@@ -673,7 +690,7 @@ export function DatabasePage() {
   });
 
   const createViewMutation = useMutation({
-    mutationFn: (payload: { name: string; type: 'board' | 'table' | 'list' }) =>
+    mutationFn: (payload: { name: string; type: DatabaseViewType }) =>
       api.createView(databaseId!, {
         name: payload.name,
         type: payload.type,
@@ -931,15 +948,25 @@ export function DatabasePage() {
   async function handleModalCreate(e: React.FormEvent) {
     e.preventDefault();
     if (!newTaskTitle.trim()) return;
+    const startIso = normalizeDateOnlyToIso(newTaskStartDate);
+    const dueIso = normalizeDateOnlyToIso(newTaskDueDate);
+    if (startIso && dueIso && Date.parse(startIso) > Date.parse(dueIso)) {
+      setCreateModalError('Ngày bắt đầu không thể sau hạn hoàn thành.');
+      return;
+    }
     try {
       await createItemMutation.mutateAsync({
         title: newTaskTitle.trim(),
         statusKey: newTaskStatus,
         priorityKey: newTaskPriority,
         assigneeId: newTaskAssignee || null,
+        ...(startIso ? { startDate: startIso } : {}),
+        ...(dueIso ? { dueDate: dueIso } : {}),
         markdown: newTaskMarkdown.trim() || undefined
       });
       setNewTaskTitle('');
+      setNewTaskStartDate('');
+      setNewTaskDueDate('');
       setNewTaskMarkdown('');
       setCreateModalError(null);
       setShowCreateModal(false);
@@ -1009,36 +1036,46 @@ export function DatabasePage() {
 
   const { database } = dbQuery.data;
 
+  const hasTimelineView = views.some((v) => v.type === 'timeline');
+  const isViewerTimelinePreview = !hasTimelineView && activeView === 'timeline';
+
   const viewTabs =
     views.length > 0
       ? views.map((v) => ({
           key: v.id,
           label: v.name,
           type: v.type,
-          active: selectedViewObj?.id === v.id,
+          active: !isViewerTimelinePreview && selectedViewObj?.id === v.id,
           onClick: () => handleSelectView(v)
         }))
       : [
           {
             key: 'board',
             label: 'Kanban Board',
-            type: 'board' as const,
+            type: 'board' as DatabaseViewType,
             active: activeView === 'board',
             onClick: () => setActiveView('board')
           },
           {
             key: 'table',
             label: 'Bảng chi tiết',
-            type: 'table' as const,
+            type: 'table' as DatabaseViewType,
             active: activeView === 'table',
             onClick: () => setActiveView('table')
           },
           {
             key: 'list',
             label: 'Danh sách',
-            type: 'list' as const,
+            type: 'list' as DatabaseViewType,
             active: activeView === 'list',
             onClick: () => setActiveView('list')
+          },
+          {
+            key: 'timeline',
+            label: 'Timeline',
+            type: 'timeline' as DatabaseViewType,
+            active: activeView === 'timeline',
+            onClick: () => setActiveView('timeline')
           }
         ];
 
@@ -1047,15 +1084,26 @@ export function DatabasePage() {
       {/* Header */}
       <div className="mb-5 flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            {renderNodeIcon(database.icon, 'database', 'h-5 w-5 shrink-0 text-accent')}
-            <h1 className="truncate text-2xl font-bold tracking-tight text-ink">{database.name}</h1>
+          <div className="flex items-center gap-2.5">
+            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-surface text-ink">
+              {renderNodeIcon(database.icon, 'database', 'h-4 w-4 shrink-0')}
+            </span>
+            <h1 className="truncate text-2xl font-semibold tracking-tight text-ink">{database.name}</h1>
           </div>
-          {database.description && <p className="mt-1 text-sm text-muted">{database.description}</p>}
+          {database.description && <p className="mt-1.5 text-sm text-muted">{database.description}</p>}
         </div>
 
         {canWrite && (
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowTemplateGallery(true)}
+              className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-lg border border-line bg-bg px-3 py-2 text-xs font-medium text-ink transition-colors hover:bg-surface-hover"
+            >
+              <LayoutTemplate className="h-3.5 w-3.5 text-muted" strokeWidth={1.6} />
+              <span>Dùng mẫu</span>
+            </button>
+
             <button
               type="button"
               onClick={() => {
@@ -1066,9 +1114,9 @@ export function DatabasePage() {
                 setPropRenameDrafts(drafts);
                 setShowPropsModal(true);
               }}
-              className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-lg border border-line bg-bg px-3 py-2 text-xs font-semibold text-muted hover:bg-surface-hover hover:text-ink"
+              className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-lg border border-line bg-bg px-3 py-2 text-xs font-medium text-muted transition-colors hover:bg-surface-hover hover:text-ink"
             >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.6} />
               <span>Thuộc tính</span>
             </button>
 
@@ -1082,9 +1130,9 @@ export function DatabasePage() {
                 setDbDescDraft(database.description ?? '');
                 setShowSettingsModal(true);
               }}
-              className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-lg border border-line bg-bg px-3 py-2 text-xs font-semibold text-muted hover:bg-surface-hover hover:text-ink"
+              className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-lg border border-line bg-bg px-3 py-2 text-xs font-medium text-muted transition-colors hover:bg-surface-hover hover:text-ink"
             >
-              <Settings className="h-3.5 w-3.5" />
+              <Settings className="h-3.5 w-3.5" strokeWidth={1.6} />
               <span>Cài đặt</span>
             </button>
 
@@ -1092,11 +1140,13 @@ export function DatabasePage() {
               type="button"
               onClick={() => {
                 setCreateModalError(null);
+                setNewTaskStartDate('');
+                setNewTaskDueDate('');
                 setShowCreateModal(true);
               }}
-              className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-white hover:bg-accent-hover"
+              className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-lg bg-accent px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-accent-hover"
             >
-              <Plus className="h-4 w-4" />
+              <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>Tạo Task mới</span>
             </button>
           </div>
@@ -1104,11 +1154,18 @@ export function DatabasePage() {
       </div>
 
       {/* View Switcher + Filter Bar */}
-      <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3">
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-line pb-2">
         <div className="flex flex-wrap items-center gap-2">
-          <div role="tablist" aria-label="Chế độ xem bảng công việc" className="inline-flex flex-wrap rounded-lg border border-line bg-surface p-0.5">
+          <div role="tablist" aria-label="Chế độ xem bảng công việc" className="inline-flex flex-wrap items-center gap-1">
             {viewTabs.map((tab) => {
-              const Icon = tab.type === 'board' ? Kanban : tab.type === 'table' ? Table2 : List;
+              const Icon =
+                tab.type === 'board'
+                  ? Kanban
+                  : tab.type === 'table'
+                    ? Table2
+                    : tab.type === 'timeline'
+                      ? CalendarRange
+                      : List;
               return (
                 <button
                   key={tab.key}
@@ -1116,16 +1173,42 @@ export function DatabasePage() {
                   type="button"
                   aria-selected={tab.active}
                   onClick={tab.onClick}
-                  className={`inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
-                    tab.active ? 'bg-bg text-accent shadow-xs' : 'text-muted hover:text-ink'
+                  className={`inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
+                    tab.active
+                      ? 'border-ink text-ink'
+                      : 'border-transparent text-muted hover:bg-surface hover:text-ink rounded-t-md'
                   }`}
                 >
-                  <Icon className="h-3.5 w-3.5" />
+                  <Icon className="h-3.5 w-3.5" strokeWidth={1.6} />
                   <span>{tab.label}</span>
                 </button>
               );
             })}
+            {isViewerTimelinePreview && (
+              <span className="inline-flex items-center gap-1.5 border-b-2 border-ink px-3 py-2 text-xs font-medium text-ink">
+                <CalendarRange className="h-3.5 w-3.5" strokeWidth={1.6} />
+                <span>Timeline (Xem trước)</span>
+              </span>
+            )}
           </div>
+
+          {views.length > 0 && !hasTimelineView && !isViewerTimelinePreview && (
+            <button
+              type="button"
+              disabled={canWrite && createViewMutation.isPending}
+              onClick={() => {
+                if (canWrite) {
+                  createViewMutation.mutate({ name: 'Timeline', type: 'timeline' });
+                } else {
+                  setActiveView('timeline');
+                }
+              }}
+              className="inline-flex min-h-[32px] sm:min-h-0 items-center gap-1 rounded-md border border-dashed border-border-ui/70 bg-surface px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:border-accent hover:bg-accent-soft hover:text-accent disabled:opacity-50"
+            >
+              <CalendarRange className="h-3.5 w-3.5" strokeWidth={1.6} />
+              <span>+ Timeline</span>
+            </button>
+          )}
 
           {canWrite && (
             <div className="flex flex-wrap items-center gap-1">
@@ -1135,9 +1218,9 @@ export function DatabasePage() {
                   setViewModalError(null);
                   setShowCreateViewModal(true);
                 }}
-                className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1 rounded-md border border-line px-2.5 sm:px-2 py-1.5 sm:py-1 text-xs font-medium text-muted hover:bg-surface-hover hover:text-ink"
+                className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1 rounded-md border border-line px-2.5 sm:px-2 py-1.5 sm:py-1 text-xs font-medium text-muted transition-colors hover:bg-surface-hover hover:text-ink"
               >
-                <Plus className="h-3 w-3" />
+                <Plus className="h-3 w-3" strokeWidth={1.6} />
                 <span>Tạo view</span>
               </button>
               {selectedViewObj && (
@@ -1146,7 +1229,7 @@ export function DatabasePage() {
                     type="button"
                     disabled={updateViewMutation.isPending}
                     onClick={() => updateViewMutation.mutate(selectedViewObj)}
-                    className="inline-flex min-h-[36px] sm:min-h-0 items-center rounded-md border border-line px-2.5 sm:px-2 py-1.5 sm:py-1 text-xs font-medium text-muted hover:bg-surface-hover hover:text-ink disabled:opacity-40"
+                    className="inline-flex min-h-[36px] sm:min-h-0 items-center rounded-md border border-line px-2.5 sm:px-2 py-1.5 sm:py-1 text-xs font-medium text-muted transition-colors hover:bg-surface-hover hover:text-ink disabled:opacity-40"
                   >
                     Lưu view
                   </button>
@@ -1154,7 +1237,7 @@ export function DatabasePage() {
                     type="button"
                     disabled={views.length <= 1 || deleteViewMutation.isPending}
                     onClick={() => setConfirmDeleteView(selectedViewObj)}
-                    className="inline-flex min-h-[36px] sm:min-h-0 items-center rounded-md border border-line px-2.5 sm:px-2 py-1.5 sm:py-1 text-xs font-medium text-muted hover:border-danger/40 hover:text-danger disabled:opacity-40"
+                    className="inline-flex min-h-[36px] sm:min-h-0 items-center rounded-md border border-line px-2.5 sm:px-2 py-1.5 sm:py-1 text-xs font-medium text-muted transition-colors hover:border-danger/40 hover:text-danger disabled:opacity-40"
                   >
                     Xóa view
                   </button>
@@ -1332,15 +1415,37 @@ export function DatabasePage() {
           />
         )}
 
+        {activeView === 'timeline' && (
+          <TimelineView
+            items={items}
+            statusOptions={statusOptions}
+            priorityOptions={priorityOptions}
+            canWrite={canWrite}
+            onSelectItem={openSidePeek}
+            onScheduleItem={
+              canWrite
+                ? (item, startDate, dueDate) =>
+                    inlinePatchMutation.mutateAsync({
+                      itemId: item.id,
+                      rowVersion: item.rowVersion,
+                      startDate,
+                      dueDate
+                    })
+                : undefined
+            }
+          />
+        )}
+
         {activeView === 'table' && (
           <div className="overflow-x-auto rounded-xl border border-line bg-bg">
-            <table className="w-full min-w-[680px] border-collapse text-left text-sm">
+            <table className="w-full min-w-[780px] border-collapse text-left text-sm">
               <thead>
-                <tr className="border-b border-line bg-surface text-xs font-semibold uppercase tracking-wide text-muted">
+                <tr className="border-b border-line bg-surface text-xs font-medium text-muted">
                   <th className="px-4 py-3">Tên công việc</th>
                   <th className="px-4 py-3">Trạng thái</th>
                   <th className="px-4 py-3">Độ ưu tiên</th>
                   <th className="px-4 py-3">Người phụ trách</th>
+                  <th className="px-4 py-3">Ngày bắt đầu</th>
                   <th className="px-4 py-3">Hạn hoàn thành</th>
                   {customProps.map((prop) => (
                     <th key={prop.id} className="px-4 py-3">
@@ -1353,7 +1458,7 @@ export function DatabasePage() {
               <tbody className="divide-y divide-line">
                 {items.length === 0 ? (
                   <tr>
-                    <td colSpan={6 + customProps.length} className="px-4 py-10 text-center text-sm text-muted">
+                    <td colSpan={7 + customProps.length} className="px-4 py-10 text-center text-sm text-muted">
                       <Filter className="mx-auto mb-2 h-5 w-5 opacity-50" />
                       Không có task nào phù hợp bộ lọc hiện tại.
                     </td>
@@ -1507,20 +1612,55 @@ export function DatabasePage() {
                           )}
                         </td>
 
-                        <td className="px-4 py-3 text-xs text-muted">
+                        <td className="px-4 py-3 text-xs text-muted tabular-nums">
+                          {canWrite && !item.isLocked ? (
+                            <input
+                              type="date"
+                              aria-label={`Đổi ngày bắt đầu cho ${item.title}`}
+                              disabled={rowDisabled}
+                              value={extractDateOnlyInput(item.startDate)}
+                              onChange={(e) => {
+                                const nextStart = normalizeDateOnlyToIso(e.target.value);
+                                if (nextStart && item.dueDate && Date.parse(nextStart) > Date.parse(item.dueDate)) {
+                                  setBoardError('Ngày bắt đầu không thể sau hạn hoàn thành.');
+                                  return;
+                                }
+                                setBoardError(null);
+                                inlinePatchMutation.mutate({
+                                  itemId: item.id,
+                                  rowVersion: item.rowVersion,
+                                  startDate: nextStart
+                                });
+                              }}
+                              className="rounded border border-line bg-bg px-2 py-1 text-xs text-ink disabled:opacity-50"
+                            />
+                          ) : item.startDate ? (
+                            formatDateOnlyVi(item.startDate)
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+
+                        <td className="px-4 py-3 text-xs text-muted tabular-nums">
                           {canWrite && !item.isLocked ? (
                             <input
                               type="date"
                               aria-label={`Đổi hạn hoàn thành cho ${item.title}`}
                               disabled={rowDisabled}
                               value={extractDateOnlyInput(item.dueDate)}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const nextDue = normalizeDateOnlyToIso(e.target.value);
+                                if (nextDue && item.startDate && Date.parse(item.startDate) > Date.parse(nextDue)) {
+                                  setBoardError('Hạn hoàn thành phải từ ngày bắt đầu trở đi.');
+                                  return;
+                                }
+                                setBoardError(null);
                                 inlinePatchMutation.mutate({
                                   itemId: item.id,
                                   rowVersion: item.rowVersion,
-                                  dueDate: normalizeDateOnlyToIso(e.target.value)
-                                })
-                              }
+                                  dueDate: nextDue
+                                });
+                              }}
                               className="rounded border border-line bg-bg px-2 py-1 text-xs text-ink disabled:opacity-50"
                             />
                           ) : item.dueDate ? (
@@ -1790,16 +1930,18 @@ export function DatabasePage() {
                       <span className="truncate text-sm font-medium text-ink">{item.title}</span>
                       {item.isLocked && <Lock className="h-3.5 w-3.5 shrink-0 text-warning" />}
                     </div>
-                    <div className="flex items-center gap-3 text-xs text-muted">
+                    <div className="flex items-center gap-3 text-xs text-muted tabular-nums">
                       <Badge color={pr?.color ?? 'slate'}>{pr?.label ?? item.priorityKey}</Badge>
-                      {item.dueDate && (
+                      {(item.startDate || item.dueDate) && (
                         <span className="inline-flex items-center gap-1">
-                          <Calendar className="h-3.5 w-3.5" />
-                          {formatDateOnlyVi(item.dueDate)}
+                          <Calendar className="h-3.5 w-3.5" strokeWidth={1.6} />
+                          {item.startDate && item.dueDate
+                            ? `${formatDateOnlyVi(item.startDate)} → ${formatDateOnlyVi(item.dueDate)}`
+                            : formatDateOnlyVi(item.dueDate || item.startDate)}
                         </span>
                       )}
                       <span className="inline-flex items-center gap-1" title="Bình luận đang mở">
-                        <MessageSquare className="h-3.5 w-3.5" />
+                        <MessageSquare className="h-3.5 w-3.5" strokeWidth={1.6} />
                         {item.openCommentCount}
                       </span>
                       {item.assignee && (
@@ -1867,7 +2009,7 @@ export function DatabasePage() {
           role="dialog"
           aria-modal="true"
           aria-label="Tạo Task mới"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-900/40 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#2f2d28]/35 p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setShowCreateModal(false);
           }}
@@ -1966,6 +2108,33 @@ export function DatabasePage() {
               </div>
             </div>
 
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="create-task-start-date" className="mb-1 block text-xs font-semibold text-ink">
+                  Ngày bắt đầu (tùy chọn)
+                </label>
+                <input
+                  id="create-task-start-date"
+                  type="date"
+                  value={newTaskStartDate}
+                  onChange={(e) => setNewTaskStartDate(e.target.value)}
+                  className="w-full rounded-lg border border-line bg-bg px-2.5 py-2 text-xs text-ink focus:border-accent focus:outline-none"
+                />
+              </div>
+              <div>
+                <label htmlFor="create-task-due-date" className="mb-1 block text-xs font-semibold text-ink">
+                  Hạn hoàn thành (tùy chọn)
+                </label>
+                <input
+                  id="create-task-due-date"
+                  type="date"
+                  value={newTaskDueDate}
+                  onChange={(e) => setNewTaskDueDate(e.target.value)}
+                  className="w-full rounded-lg border border-line bg-bg px-2.5 py-2 text-xs text-ink focus:border-accent focus:outline-none"
+                />
+              </div>
+            </div>
+
             <div>
               <label htmlFor="create-task-markdown" className="mb-1 block text-xs font-semibold text-ink">
                 Đặc tả nhanh (hỗ trợ Markdown)
@@ -2006,7 +2175,7 @@ export function DatabasePage() {
           role="dialog"
           aria-modal="true"
           aria-label="Tạo chế độ xem mới"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-900/40 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#2f2d28]/35 p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setShowCreateViewModal(false);
           }}
@@ -2061,12 +2230,13 @@ export function DatabasePage() {
               <select
                 id="create-view-type"
                 value={newViewType}
-                onChange={(e) => setNewViewType(e.target.value as 'board' | 'table' | 'list')}
+                onChange={(e) => setNewViewType(e.target.value as DatabaseViewType)}
                 className="w-full rounded-lg border border-line bg-bg px-3 py-2 text-sm text-ink"
               >
                 <option value="board">Kanban Board</option>
                 <option value="table">Bảng chi tiết</option>
                 <option value="list">Danh sách</option>
+                <option value="timeline">Timeline (Gantt)</option>
               </select>
             </div>
 
@@ -2096,7 +2266,7 @@ export function DatabasePage() {
           role="dialog"
           aria-modal="true"
           aria-label="Quản lý thuộc tính"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-900/40 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#2f2d28]/35 p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) {
               setShowPropsModal(false);
@@ -2345,7 +2515,7 @@ export function DatabasePage() {
               }}
               className="space-y-3 border-t border-line pt-4"
             >
-              <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">Thêm thuộc tính tùy chỉnh</h3>
+              <h3 className="text-xs font-medium text-muted">Thêm thuộc tính tùy chỉnh</h3>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label htmlFor="new-prop-name" className="mb-1 block text-xs font-semibold text-ink">
@@ -2434,7 +2604,7 @@ export function DatabasePage() {
           role="dialog"
           aria-modal="true"
           aria-label="Cài đặt bảng công việc"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-900/40 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#2f2d28]/35 p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) {
               setShowSettingsModal(false);
@@ -2589,7 +2759,7 @@ export function DatabasePage() {
           role="dialog"
           aria-modal="true"
           aria-label="Xác nhận xóa chế độ xem"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-900/40 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#2f2d28]/35 p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setConfirmDeleteView(null);
           }}
@@ -2677,6 +2847,15 @@ export function DatabasePage() {
           onClose={closeSidePeek}
         />
       )}
+
+      {/* Task Template Gallery Modal */}
+      <TemplateGalleryModal
+        open={showTemplateGallery}
+        initialKind="task"
+        defaultSpaceId={database.spaceId}
+        defaultDatabaseId={databaseId ?? null}
+        onClose={() => setShowTemplateGallery(false)}
+      />
     </div>
   );
 }

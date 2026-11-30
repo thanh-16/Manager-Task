@@ -41,6 +41,10 @@ export default defineConfig({
         target: apiTarget,
         changeOrigin: true
       },
+      '/mcp': {
+        target: apiTarget,
+        changeOrigin: true
+      },
       '/ws': {
         target: apiTarget.replace(/^http/, 'ws'),
         ws: true,

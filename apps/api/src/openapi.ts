@@ -780,7 +780,7 @@ export function buildOpenApiSpec(serverUrl?: string) {
       },
       '/api/v1/databases/{databaseId}/views': {
         post: {
-          summary: 'Create a database view (board, table, or list)',
+          summary: 'Create a database view (board, table, list, or timeline)',
           security: userAuth,
           parameters: [uuidPathParam('databaseId', 'Database ID')],
           requestBody: jsonReqBody({
@@ -788,7 +788,7 @@ export function buildOpenApiSpec(serverUrl?: string) {
             required: ['name', 'type'],
             properties: {
               name: { type: 'string', minLength: 1, maxLength: 80 },
-              type: { type: 'string', enum: ['table', 'board', 'list'] },
+              type: { type: 'string', enum: ['table', 'board', 'list', 'timeline'] },
               groupByPropertyId: { type: ['string', 'null'], format: 'uuid' },
               filtersJson: { type: 'array', maxItems: 20 },
               sortsJson: { type: 'array', maxItems: 10 },
@@ -818,7 +818,7 @@ export function buildOpenApiSpec(serverUrl?: string) {
             type: 'object',
             properties: {
               name: { type: 'string', minLength: 1, maxLength: 80 },
-              type: { type: 'string', enum: ['table', 'board', 'list'] },
+              type: { type: 'string', enum: ['table', 'board', 'list', 'timeline'] },
               groupByPropertyId: { type: ['string', 'null'], format: 'uuid' },
               filtersJson: { type: 'array', maxItems: 20 },
               sortsJson: { type: 'array', maxItems: 10 },
@@ -865,6 +865,7 @@ export function buildOpenApiSpec(serverUrl?: string) {
               statusKey: { type: 'string', minLength: 1, maxLength: 40, default: 'todo' },
               priorityKey: { type: 'string', minLength: 1, maxLength: 40, default: 'medium' },
               assigneeId: { type: ['string', 'null'], format: 'uuid' },
+              startDate: { type: ['string', 'null'], format: 'date-time' },
               dueDate: { type: ['string', 'null'], format: 'date-time' },
               markdown: { type: 'string', maxLength: 200000 },
               customValues: { $ref: '#/components/schemas/CustomValuesMap' }
@@ -876,7 +877,7 @@ export function buildOpenApiSpec(serverUrl?: string) {
             '401': errResp('Unauthorized'),
             '403': errResp('Forbidden or private space access denied'),
             '404': errResp('Database not found'),
-            '422': errResp('Validation failed, markdown too deep, or invalid customValues')
+            '422': errResp('Validation failed, markdown too deep, invalid date order, or invalid customValues')
           }
         }
       },
@@ -905,6 +906,7 @@ export function buildOpenApiSpec(serverUrl?: string) {
               statusKey: { type: 'string', minLength: 1, maxLength: 40 },
               priorityKey: { type: 'string', minLength: 1, maxLength: 40 },
               assigneeId: { type: ['string', 'null'], format: 'uuid' },
+              startDate: { type: ['string', 'null'], format: 'date-time' },
               dueDate: { type: ['string', 'null'], format: 'date-time' },
               customValues: { $ref: '#/components/schemas/CustomValuesMap' },
               rowVersion: { type: 'integer', minimum: 1 }
@@ -917,7 +919,7 @@ export function buildOpenApiSpec(serverUrl?: string) {
             '403': errResp('Forbidden, private space denied, or locked'),
             '404': errResp('Database or item not found'),
             '409': errResp('Version conflict'),
-            '422': errResp('Validation failed or invalid customValues')
+            '422': errResp('Validation failed, invalid date order, or invalid customValues')
           }
         },
         delete: {
@@ -1107,6 +1109,92 @@ export function buildOpenApiSpec(serverUrl?: string) {
           }
         }
       },
+      '/api/v1/templates': {
+        get: {
+          summary: 'List built-in and workspace custom page/task templates',
+          security: userAuth,
+          parameters: [
+            { name: 'kind', in: 'query', schema: { type: 'string', enum: ['page', 'task'] } }
+          ],
+          responses: {
+            '200': { description: 'Templates list' },
+            '400': errResp('Invalid kind query parameter'),
+            '401': errResp('Unauthorized')
+          }
+        },
+        post: {
+          summary: 'Create a workspace custom page or task template',
+          security: userAuth,
+          requestBody: jsonReqBody({
+            type: 'object',
+            required: ['kind', 'name'],
+            properties: {
+              kind: { type: 'string', enum: ['page', 'task'] },
+              category: {
+                type: 'string',
+                enum: ['engineering', 'product', 'meetings', 'operations', 'general'],
+                default: 'general'
+              },
+              name: { type: 'string', minLength: 2, maxLength: 120 },
+              description: { type: 'string', maxLength: 300, default: '' },
+              icon: { type: 'string', minLength: 1, maxLength: 32, default: 'file-text' },
+              defaultTitle: { type: 'string', minLength: 1, maxLength: 200, default: 'Untitled' },
+              markdown: { type: 'string', maxLength: 200000, default: '' },
+              defaultStatusKey: { type: ['string', 'null'], minLength: 1, maxLength: 40 },
+              defaultPriorityKey: { type: ['string', 'null'], minLength: 1, maxLength: 40 }
+            }
+          }),
+          responses: {
+            '201': { description: 'Template created' },
+            '400': errResp('Invalid JSON'),
+            '401': errResp('Unauthorized'),
+            '403': errResp('Forbidden'),
+            '422': errResp('Validation failed')
+          }
+        }
+      },
+      '/api/v1/templates/{templateId}': {
+        delete: {
+          summary: 'Delete a workspace custom template (Creator or Admin only; system templates are immutable)',
+          security: userAuth,
+          parameters: [{ name: 'templateId', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            '200': { description: 'Template deleted' },
+            '400': errResp('Invalid UUID'),
+            '401': errResp('Unauthorized'),
+            '403': errResp('System template immutable or forbidden'),
+            '404': errResp('Template not found')
+          }
+        }
+      },
+      '/api/v1/templates/{templateId}/apply': {
+        post: {
+          summary: 'Apply a built-in or custom template to create a new Page or Task',
+          security: userAuth,
+          parameters: [{ name: 'templateId', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: jsonReqBody({
+            type: 'object',
+            properties: {
+              spaceId: { type: 'string', format: 'uuid' },
+              parentPageId: { type: ['string', 'null'], format: 'uuid' },
+              databaseId: { type: 'string', format: 'uuid' },
+              title: { type: 'string', minLength: 1, maxLength: 200 },
+              statusKey: { type: 'string', minLength: 1, maxLength: 40 },
+              priorityKey: { type: 'string', minLength: 1, maxLength: 40 },
+              startDate: { type: ['string', 'null'], format: 'date-time' },
+              dueDate: { type: ['string', 'null'], format: 'date-time' }
+            }
+          }),
+          responses: {
+            '201': { description: 'Page or Task created from template' },
+            '400': errResp('Invalid JSON'),
+            '401': errResp('Unauthorized'),
+            '403': errResp('Forbidden or private space access denied'),
+            '404': errResp('Template, space, parent page, or database not found'),
+            '422': errResp('Validation failed, invalid status/priority, or invalid date order')
+          }
+        }
+      },
       '/api/v1/agent/databases': {
         get: {
           summary: 'List accessible workspace databases for Antigravity Agent',
@@ -1129,6 +1217,21 @@ export function buildOpenApiSpec(serverUrl?: string) {
           }
         }
       },
+      '/api/v1/agent/templates': {
+        get: {
+          summary: 'List built-in and workspace custom templates for Antigravity Agent (requires pages:read or tasks:read)',
+          security: agentAuth,
+          parameters: [
+            { name: 'kind', in: 'query', schema: { type: 'string', enum: ['page', 'task'] } }
+          ],
+          responses: {
+            '200': { description: 'Templates list' },
+            '400': errResp('Invalid kind query parameter'),
+            '401': errResp('Invalid/expired/revoked API key'),
+            '403': errResp('Insufficient scope')
+          }
+        }
+      },
       '/api/v1/agent/tasks': {
         get: {
           summary: 'Query sprint tasks for Antigravity Agent',
@@ -1137,6 +1240,9 @@ export function buildOpenApiSpec(serverUrl?: string) {
             { name: 'databaseId', in: 'query', schema: { type: 'string', format: 'uuid' } },
             { name: 'status', in: 'query', schema: { type: 'string' } },
             { name: 'statusKey', in: 'query', schema: { type: 'string' } },
+            { name: 'priority', in: 'query', schema: { type: 'string' } },
+            { name: 'priorityKey', in: 'query', schema: { type: 'string' } },
+            { name: 'q', in: 'query', schema: { type: 'string' } },
             { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 50 } }
           ],
           responses: {
@@ -1147,7 +1253,7 @@ export function buildOpenApiSpec(serverUrl?: string) {
           }
         },
         post: {
-          summary: 'Push a Markdown Task into a Task Database (supports Idempotency-Key)',
+          summary: 'Push a Markdown Task into a Task Database (supports Idempotency-Key and Timeline startDate/dueDate)',
           security: agentAuth,
           parameters: [idempotencyHeaderParam],
           requestBody: jsonReqBody({
@@ -1159,6 +1265,7 @@ export function buildOpenApiSpec(serverUrl?: string) {
               statusKey: { type: 'string', minLength: 1, maxLength: 40, default: 'todo' },
               priorityKey: { type: 'string', minLength: 1, maxLength: 40, default: 'medium' },
               assigneeEmail: { type: ['string', 'null'], format: 'email' },
+              startDate: { type: ['string', 'null'], format: 'date-time' },
               dueDate: { type: ['string', 'null'], format: 'date-time' },
               markdown: { type: 'string', maxLength: 200000, default: '' }
             }
@@ -1170,13 +1277,13 @@ export function buildOpenApiSpec(serverUrl?: string) {
             '403': errResp('Insufficient scope'),
             '404': errResp('Database not found'),
             '409': errResp('Idempotency payload conflict'),
-            '422': errResp('Validation failed')
+            '422': errResp('Validation failed or invalid date order')
           }
         }
       },
       '/api/v1/agent/tasks/{taskId}': {
         patch: {
-          summary: 'Update task status/properties or append/replace Markdown spec (supports Idempotency-Key)',
+          summary: 'Update task status/properties/dates or append/replace Markdown spec (supports Idempotency-Key)',
           security: agentAuth,
           parameters: [uuidPathParam('taskId', 'Task Item ID'), idempotencyHeaderParam],
           requestBody: jsonReqBody({
@@ -1186,6 +1293,7 @@ export function buildOpenApiSpec(serverUrl?: string) {
               statusKey: { type: 'string', minLength: 1, maxLength: 40 },
               priorityKey: { type: 'string', minLength: 1, maxLength: 40 },
               assigneeEmail: { type: ['string', 'null'], format: 'email' },
+              startDate: { type: ['string', 'null'], format: 'date-time' },
               dueDate: { type: ['string', 'null'], format: 'date-time' },
               appendMarkdown: { type: 'string', maxLength: 100000 },
               replaceMarkdown: { type: 'string', maxLength: 200000 }
@@ -1198,7 +1306,7 @@ export function buildOpenApiSpec(serverUrl?: string) {
             '403': errResp('Insufficient scope or locked'),
             '404': errResp('Task not found'),
             '409': errResp('Idempotency payload conflict'),
-            '422': errResp('Validation failed')
+            '422': errResp('Validation failed or invalid date order')
           }
         }
       },
@@ -1209,6 +1317,7 @@ export function buildOpenApiSpec(serverUrl?: string) {
           parameters: [
             { name: 'spaceId', in: 'query', schema: { type: 'string', format: 'uuid' } },
             { name: 'parentPageId', in: 'query', schema: { type: 'string', format: 'uuid' } },
+            { name: 'q', in: 'query', schema: { type: 'string' } },
             { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 50 } }
           ],
           responses: {
@@ -1302,6 +1411,42 @@ export function buildOpenApiSpec(serverUrl?: string) {
             '404': errResp('Page or parent comment not found'),
             '409': errResp('Idempotency payload conflict'),
             '422': errResp('Validation failed')
+          }
+        }
+      },
+      '/mcp': {
+        post: {
+          summary: 'Remote Stateless Streamable HTTP MCP JSON-RPC 2.0 endpoint (Agent API Key only)',
+          security: agentAuth,
+          requestBody: jsonReqBody({
+            type: 'object',
+            required: ['jsonrpc', 'method'],
+            properties: {
+              jsonrpc: { type: 'string', enum: ['2.0'] },
+              id: { oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'null' }] },
+              method: { type: 'string' },
+              params: { type: 'object', additionalProperties: true }
+            }
+          }),
+          responses: {
+            '200': { description: 'JSON-RPC 2.0 response' },
+            '202': { description: 'JSON-RPC 2.0 notification accepted' },
+            '400': { description: 'JSON-RPC parse error (-32700) or invalid request (-32600)' },
+            '401': errResp('Invalid, revoked, expired, or missing Agent API key')
+          }
+        },
+        get: {
+          summary: 'SSE stream endpoint (returns 405 Method Not Allowed in stateless Streamable HTTP mode)',
+          responses: {
+            '405': errResp('Method Not Allowed (Allow: POST)')
+          }
+        },
+        delete: {
+          summary: 'Stateless MCP session termination acknowledgement (Agent API Key only)',
+          security: agentAuth,
+          responses: {
+            '204': { description: 'Session terminated' },
+            '401': errResp('Invalid, revoked, expired, or missing Agent API key')
           }
         }
       }

@@ -7,6 +7,7 @@ import {
   ExternalLink,
   Flag,
   Layers,
+  LayoutTemplate,
   Loader2,
   Lock,
   RefreshCw,
@@ -19,6 +20,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import {
   extractDateOnlyInput,
   normalizeDateOnlyToIso,
+  tipTapDocToMarkdown,
   type CustomPropertyValue,
   type CustomValuesMap,
   type TipTapDoc,
@@ -38,8 +40,10 @@ import { useWorkspaceStore, type PresenceUser } from '../store/useWorkspaceStore
 import { getInitials } from './Badge';
 import { BlockEditor } from './BlockEditor';
 import { CommentThread } from './CommentThread';
+import { SaveAsTemplateModal } from './TemplateGalleryModal';
 
 const EMPTY_PRESENCE: PresenceUser[] = [];
+const EMPTY_PROPERTIES: DatabasePropertyDto[] = [];
 
 interface SidePeekDrawerProps {
   databaseId: string;
@@ -84,7 +88,7 @@ export function SidePeekDrawer({
   statusOptions,
   priorityOptions,
   members,
-  properties = [],
+  properties = EMPTY_PROPERTIES,
   canWrite,
   onClose
 }: SidePeekDrawerProps) {
@@ -101,6 +105,9 @@ export function SidePeekDrawer({
   const [hasDirtyBody, setHasDirtyBody] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [confirmDeleteTask, setConfirmDeleteTask] = useState(false);
+  const [saveTemplateOpen, setSaveTemplateOpen] = useState(false);
+  const [templateSavedNotice, setTemplateSavedNotice] = useState<string | null>(null);
+  const [dateError, setDateError] = useState<string | null>(null);
   const [openingFullPage, setOpeningFullPage] = useState(false);
   const [customDrafts, setCustomDrafts] = useState<Record<string, string>>({});
 
@@ -162,6 +169,9 @@ export function SidePeekDrawer({
     isDeletingRef.current = false;
     setIsDeleting(false);
     setConfirmDeleteTask(false);
+    setSaveTemplateOpen(false);
+    setTemplateSavedNotice(null);
+    setDateError(null);
     lastFailedDirectPatchRef.current = null;
     isConflictRef.current = false;
     setIsConflict(false);
@@ -200,7 +210,8 @@ export function SidePeekDrawer({
   useFocusTrap(drawerPanelRef, {
     isOpen: true,
     autoFocus: false,
-    ignoreEscapeWhen: () => confirmDeleteTask || useWorkspaceStore.getState().commandPaletteOpen
+    ignoreEscapeWhen: () =>
+      confirmDeleteTask || saveTemplateOpen || useWorkspaceStore.getState().commandPaletteOpen
   });
 
   useFocusTrap(confirmDeleteRef, {
@@ -316,6 +327,14 @@ export function SidePeekDrawer({
           }
         }
       }
+      const prevKeys = Object.keys(prev);
+      const nextKeys = Object.keys(nextDrafts);
+      if (
+        prevKeys.length === nextKeys.length &&
+        nextKeys.every((k) => prev[k] === nextDrafts[k])
+      ) {
+        return prev;
+      }
       return nextDrafts;
     });
   }, [item, customProps, itemCustomMap]);
@@ -425,6 +444,7 @@ export function SidePeekDrawer({
             if (patch.statusKey !== undefined) directFields.statusKey = patch.statusKey;
             if (patch.priorityKey !== undefined) directFields.priorityKey = patch.priorityKey;
             if (patch.assigneeId !== undefined) directFields.assigneeId = patch.assigneeId;
+            if (patch.startDate !== undefined) directFields.startDate = patch.startDate;
             if (patch.dueDate !== undefined) directFields.dueDate = patch.dueDate;
             if (Object.keys(directFields).length > 0) {
               lastFailedDirectPatchRef.current = {
@@ -769,7 +789,7 @@ export function SidePeekDrawer({
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape' && !e.defaultPrevented && !confirmDeleteTask) {
+      if (e.key === 'Escape' && !e.defaultPrevented && !confirmDeleteTask && !saveTemplateOpen) {
         handleClose();
       }
     }
@@ -798,7 +818,7 @@ export function SidePeekDrawer({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('beforeunload', onBeforeUnload);
     };
-  }, [handleClose, flushSaves, confirmDeleteTask]);
+  }, [handleClose, flushSaves, confirmDeleteTask, saveTemplateOpen]);
 
   useEffect(() => {
     return () => {
@@ -917,7 +937,7 @@ export function SidePeekDrawer({
       role="dialog"
       aria-modal="true"
       aria-label="Chi tiết công việc"
-      className="fixed inset-0 z-50 flex justify-end bg-slate-900/35"
+      className="fixed inset-0 z-50 flex justify-end bg-[#2f2d28]/35"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) handleClose();
       }}
@@ -994,9 +1014,20 @@ export function SidePeekDrawer({
               <>
                 <button
                   type="button"
+                  onClick={() => {
+                    setTemplateSavedNotice(null);
+                    setSaveTemplateOpen(true);
+                  }}
+                  className="inline-flex min-h-[36px] sm:min-h-0 shrink-0 items-center gap-1 rounded-md border border-line px-2.5 py-1.5 sm:py-1 text-xs font-medium text-muted transition-colors hover:bg-surface-hover hover:text-ink"
+                >
+                  <LayoutTemplate className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  <span>Lưu thành mẫu</span>
+                </button>
+                <button
+                  type="button"
                   disabled={lockMutation.isPending}
                   onClick={() => lockMutation.mutate({ pageId: item.pageId, isLocked: !item.isLocked })}
-                  className={`inline-flex min-h-[36px] sm:min-h-0 shrink-0 items-center gap-1 rounded-md border px-2.5 py-1.5 sm:py-1 text-xs font-medium ${
+                  className={`inline-flex min-h-[36px] sm:min-h-0 shrink-0 items-center gap-1 rounded-md border px-2.5 py-1.5 sm:py-1 text-xs font-medium transition-colors ${
                     item.isLocked
                       ? 'border-warning/40 bg-warning-soft text-warning'
                       : 'border-line text-muted hover:bg-surface-hover hover:text-ink'
@@ -1044,6 +1075,20 @@ export function SidePeekDrawer({
                 <div className="flex flex-wrap items-center gap-2 rounded-lg border border-warning/30 bg-warning-soft px-3.5 py-2 text-xs font-medium text-warning">
                   <Lock className="h-3.5 w-3.5 shrink-0" />
                   <span className="min-w-0 flex-1">Task này đang bị khóa chỉnh sửa. Mở khóa ở góc trên để sửa.</span>
+                </div>
+              )}
+
+              {templateSavedNotice && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-success/30 bg-success-soft px-3.5 py-2 text-xs font-medium text-success">
+                  <span>{templateSavedNotice}</span>
+                  <button
+                    type="button"
+                    onClick={() => setTemplateSavedNotice(null)}
+                    aria-label="Đóng thông báo"
+                    className="rounded p-0.5 hover:bg-bg/60"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
                 </div>
               )}
 
@@ -1177,7 +1222,30 @@ export function SidePeekDrawer({
 
                 <label className="flex min-w-0 flex-col gap-1">
                   <span className="flex items-center gap-1.5 text-xs font-medium text-muted">
-                    <Calendar className="h-3.5 w-3.5" />
+                    <Calendar className="h-3.5 w-3.5" strokeWidth={1.6} />
+                    Ngày bắt đầu
+                  </span>
+                  <input
+                    type="date"
+                    aria-label="Ngày bắt đầu"
+                    disabled={isReadOnly}
+                    value={extractDateOnlyInput(item.startDate)}
+                    onChange={(e) => {
+                      const nextStart = normalizeDateOnlyToIso(e.target.value);
+                      if (nextStart && item.dueDate && Date.parse(nextStart) > Date.parse(item.dueDate)) {
+                        setDateError('Ngày bắt đầu không thể sau hạn hoàn thành.');
+                        return;
+                      }
+                      setDateError(null);
+                      patchPropertyMutation.mutate({ startDate: nextStart });
+                    }}
+                    className="w-full min-w-0 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-sm text-ink tabular-nums focus:border-accent focus:outline-none disabled:opacity-60"
+                  />
+                </label>
+
+                <label className="flex min-w-0 flex-col gap-1">
+                  <span className="flex items-center gap-1.5 text-xs font-medium text-muted">
+                    <Calendar className="h-3.5 w-3.5" strokeWidth={1.6} />
                     Hạn hoàn thành
                   </span>
                   <input
@@ -1185,14 +1253,24 @@ export function SidePeekDrawer({
                     aria-label="Hạn hoàn thành"
                     disabled={isReadOnly}
                     value={extractDateOnlyInput(item.dueDate)}
-                    onChange={(e) =>
-                      patchPropertyMutation.mutate({
-                        dueDate: normalizeDateOnlyToIso(e.target.value)
-                      })
-                    }
-                    className="w-full min-w-0 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-sm text-ink focus:border-accent focus:outline-none disabled:opacity-60"
+                    onChange={(e) => {
+                      const nextDue = normalizeDateOnlyToIso(e.target.value);
+                      if (nextDue && item.startDate && Date.parse(item.startDate) > Date.parse(nextDue)) {
+                        setDateError('Hạn hoàn thành phải từ ngày bắt đầu trở đi.');
+                        return;
+                      }
+                      setDateError(null);
+                      patchPropertyMutation.mutate({ dueDate: nextDue });
+                    }}
+                    className="w-full min-w-0 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-sm text-ink tabular-nums focus:border-accent focus:outline-none disabled:opacity-60"
                   />
                 </label>
+
+                {dateError && (
+                  <p role="alert" className="text-xs font-medium text-danger sm:col-span-2">
+                    {dateError}
+                  </p>
+                )}
 
                 {/* Dynamic Custom Properties */}
                 {customProps.map((prop) => {
@@ -1395,7 +1473,7 @@ export function SidePeekDrawer({
 
               {/* Full TipTap Specification Editor */}
               <div>
-                <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted">
+                <h3 className="mb-2 text-xs font-medium text-muted">
                   Đặc tả công việc (Block Editor)
                 </h3>
                 <BlockEditor
@@ -1433,7 +1511,7 @@ export function SidePeekDrawer({
           role="dialog"
           aria-modal="true"
           aria-label="Xác nhận xóa công việc"
-          className="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto bg-slate-900/50 p-4"
+          className="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto bg-[#2f2d28]/45 p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setConfirmDeleteTask(false);
           }}
@@ -1465,6 +1543,20 @@ export function SidePeekDrawer({
             </div>
           </div>
         </div>
+      )}
+
+      {item && (
+        <SaveAsTemplateModal
+          open={saveTemplateOpen}
+          kind="task"
+          defaultName={title || item.title}
+          defaultTitle={title || item.title}
+          markdown={tipTapDocToMarkdown(pendingBodyRef.current?.doc ?? item.contentJson)}
+          defaultStatusKey={item.statusKey}
+          defaultPriorityKey={item.priorityKey}
+          onClose={() => setSaveTemplateOpen(false)}
+          onSaved={(tpl) => setTemplateSavedNotice(`Đã lưu mẫu "${tpl.name}" vào Kho mẫu Workspace.`)}
+        />
       )}
     </div>
   );

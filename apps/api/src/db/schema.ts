@@ -232,7 +232,8 @@ export const databaseViews = pgTable(
   },
   (table) => [
     index('ix_database_views_db_pos').on(table.databaseId, sql`${table.position} COLLATE "C"`),
-    index('ix_database_views_group_prop').on(table.groupByPropertyId)
+    index('ix_database_views_group_prop').on(table.groupByPropertyId),
+    check('chk_database_views_type', sql`${table.type} IN ('table', 'board', 'list', 'timeline')`)
   ]
 );
 
@@ -251,6 +252,7 @@ export const databaseItems = pgTable(
     statusKey: varchar('status_key', { length: 40 }).notNull().default('todo'),
     priorityKey: varchar('priority_key', { length: 40 }).notNull().default('medium'),
     assigneeId: uuid('assignee_id').references(() => users.id, { onDelete: 'set null' }),
+    startDate: timestamp('start_date', { withTimezone: true }),
     dueDate: timestamp('due_date', { withTimezone: true }),
     position: varchar('position', { length: 128 }).notNull(),
     rowVersion: integer('row_version').notNull().default(1),
@@ -265,9 +267,16 @@ export const databaseItems = pgTable(
     index('ix_database_items_assignee_due')
       .on(table.assigneeId, table.dueDate)
       .where(isNull(table.deletedAt)),
+    index('ix_database_items_db_dates')
+      .on(table.databaseId, table.startDate, table.dueDate)
+      .where(isNull(table.deletedAt)),
     index('ix_database_items_database_id').on(table.databaseId),
     index('ix_database_items_assignee_id').on(table.assigneeId),
-    check('chk_database_items_row_version_positive', sql`${table.rowVersion} >= 1`)
+    check('chk_database_items_row_version_positive', sql`${table.rowVersion} >= 1`),
+    check(
+      'chk_database_items_date_order',
+      sql`${table.startDate} IS NULL OR ${table.dueDate} IS NULL OR ${table.startDate} <= ${table.dueDate}`
+    )
   ]
 );
 
@@ -365,5 +374,37 @@ export const agentIdempotencyRecords = pgTable(
   (table) => [
     uniqueIndex('uix_agent_idem_key').on(table.apiKeyId, table.idempotencyKey),
     index('ix_agent_idempotency_records_expires_at').on(table.expiresAt)
+  ]
+);
+
+// 14. Workspace Templates (3NF Custom Reusable Page & Task Templates)
+export const templates = pgTable(
+  'templates',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    workspaceId: uuid('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    kind: varchar('kind', { length: 16 }).notNull(),
+    category: varchar('category', { length: 40 }).notNull().default('general'),
+    name: varchar('name', { length: 120 }).notNull(),
+    description: varchar('description', { length: 300 }).notNull().default(''),
+    icon: varchar('icon', { length: 32 }).notNull().default('file-text'),
+    defaultTitle: varchar('default_title', { length: 200 }).notNull().default('Untitled'),
+    markdown: text('markdown').notNull().default(''),
+    defaultStatusKey: varchar('default_status_key', { length: 40 }),
+    defaultPriorityKey: varchar('default_priority_key', { length: 40 }),
+    createdById: uuid('created_by_id').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    index('ix_templates_workspace_kind').on(table.workspaceId, table.kind, table.category),
+    index('ix_templates_created_by_id').on(table.createdById),
+    check('chk_templates_kind', sql`${table.kind} IN ('page', 'task')`),
+    check(
+      'chk_templates_category',
+      sql`${table.category} IN ('engineering', 'product', 'meetings', 'operations', 'general')`
+    )
   ]
 );

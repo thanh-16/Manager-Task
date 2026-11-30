@@ -1,5 +1,6 @@
 import type {
   AdminResetPasswordRequest,
+  ApplyTemplateRequest,
   ChangePasswordRequest,
   CreateApiKeyRequest,
   CreateCommentRequest,
@@ -8,11 +9,13 @@ import type {
   CreatePageRequest,
   CreatePropertyRequest,
   CreateSpaceRequest,
+  CreateTemplateRequest,
   CreateViewRequest,
   CustomValuesMap,
   DatabasePropertyType,
   DatabaseViewFilter,
   DatabaseViewSort,
+  DatabaseViewType,
   LockPageRequest,
   LoginRequest,
   MoveDatabaseItemRequest,
@@ -21,6 +24,7 @@ import type {
   RegisterUserRequest,
   ResolveCommentRequest,
   SwitchWorkspaceRequest,
+  TemplateKind,
   TipTapDoc,
   UpdateCommentRequest,
   UpdateDatabaseItemRequest,
@@ -32,7 +36,8 @@ import type {
   UpdateSpaceRequest,
   UpdateViewRequest,
   UpdateWorkspaceRequest,
-  WorkspaceRole
+  WorkspaceRole,
+  WorkspaceTemplateDto
 } from '@teamdesk/shared';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 
@@ -294,6 +299,7 @@ export interface PageDetailDto {
     statusKey: string;
     priorityKey: string;
     assigneeId: string | null;
+    startDate?: string | null;
     dueDate: string | null;
     rowVersion: number;
     customValues?: CustomValuesMap;
@@ -322,7 +328,7 @@ export interface DatabaseViewDto {
   id: string;
   databaseId: string;
   name: string;
-  type: 'board' | 'table' | 'list';
+  type: DatabaseViewType;
   groupByPropertyId?: string | null;
   filtersJson?: DatabaseViewFilter[];
   sortsJson?: DatabaseViewSort[];
@@ -342,6 +348,7 @@ export interface DatabaseItemSummaryDto {
   priorityKey: string;
   assigneeId: string | null;
   assignee: { id: string; displayName: string; email: string } | null;
+  startDate?: string | null;
   dueDate: string | null;
   position: string;
   rowVersion: number;
@@ -350,6 +357,22 @@ export interface DatabaseItemSummaryDto {
   createdAt: string;
   updatedAt: string;
 }
+
+export type AppliedPagePayload = PageDetailDto['page'] | PageDetailDto;
+
+export type ApplyTemplateResponse =
+  | { kind: 'page'; page: AppliedPagePayload }
+  | { kind: 'task'; item: DatabaseItemSummaryDto; page: AppliedPagePayload };
+
+export function extractAppliedPageId(res: ApplyTemplateResponse): string | null {
+  const raw = res.page;
+  if (!raw || typeof raw !== 'object') return null;
+  if ('id' in raw && typeof raw.id === 'string') return raw.id;
+  if ('page' in raw && raw.page && typeof raw.page.id === 'string') return raw.page.id;
+  return null;
+}
+
+export type { WorkspaceTemplateDto, TemplateKind, DatabaseViewType };
 
 export interface DatabasePayloadDto {
   database: SidebarDatabaseDto;
@@ -757,5 +780,25 @@ export const api = {
       {
         method: 'DELETE'
       }
-    )
+    ),
+
+  // Workspace Templates
+  listTemplates: (kind?: TemplateKind) =>
+    apiRequest<{ items: WorkspaceTemplateDto[] }>(
+      `/api/v1/templates${kind ? `?kind=${encodeURIComponent(kind)}` : ''}`
+    ),
+  createTemplate: (body: CreateTemplateRequest) =>
+    apiRequest<{ template: WorkspaceTemplateDto }>('/api/v1/templates', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  deleteTemplate: (templateId: string) =>
+    apiRequest<{ ok: boolean; id: string }>(`/api/v1/templates/${templateId}`, {
+      method: 'DELETE'
+    }),
+  applyTemplate: (templateId: string, body: ApplyTemplateRequest = {}) =>
+    apiRequest<ApplyTemplateResponse>(`/api/v1/templates/${templateId}/apply`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    })
 };

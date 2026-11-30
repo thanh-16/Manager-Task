@@ -28,23 +28,25 @@ import {
   workspaceMembers
 } from '../../db/schema.js';
 import { AppError, assertUuid, formatZodErrors } from '../../lib/errors.js';
+import { AgentRateLimiter, type TrustedMcpDispatchMap } from '../../lib/agentRateLimit.js';
 import { generateTailPositionWithRebalance } from '../../lib/fractionalRebalance.js';
 import { resolveSpaceBroadcastScope } from '../../lib/realtimeBus.js';
 import { getAgentKey, requireAgentKey, requireAgentScope } from '../../middleware/agentAuth.js';
-import { RetrySpaceLockError, parseValidDueDate, validateItemStatusAndPriority } from '../databases/routes.js';
+import { createGlobalErrorHandler } from '../../middleware/errorHandler.js';
+import {
+  RetrySpaceLockError,
+  assertValidDateOrder,
+  parseValidDueDate,
+  parseValidIsoTimestamp,
+  validateItemStatusAndPriority
+} from '../databases/routes.js';
+import { listWorkspaceTemplates, parseTemplateKindFilter } from '../templates/routes.js';
 import type { AgentKeyContext, AppDeps, AppEnv } from '../../types.js';
 
 type DbTx = Parameters<Parameters<AppDeps['db']['transaction']>[0]>[0];
 
 const MAX_APPENDED_DOC_BYTES = 1_048_576; // 1 MiB cap on resulting TipTap JSON document
 const MAX_PAGE_NESTING_DEPTH = 32;
-const AGENT_RATE_WINDOW_MS = 60_000;
-const MAX_AGENT_RATE_BUCKETS = 10_000;
-
-interface AgentRateBucket {
-  count: number;
-  resetAt: number;
-}
 
 function parseIdempotencyHeader(c: Context): string {
   const idempotencyKey = (c.req.header('idempotency-key') || '').trim();
@@ -338,42 +340,31 @@ export async function runIdempotentAgentTx<TPayload extends Record<string, unkno
   });
 }
 
-export function createAgentRouter(deps: AppDeps): Hono<AppEnv> {
+export interface AgentRouterOptions {
+  rateLimiter?: AgentRateLimiter;
+  trustedMcpDispatches?: TrustedMcpDispatchMap;
+}
+
+export function createAgentRouter(deps: AppDeps, options?: AgentRouterOptions): Hono<AppEnv> {
   const router = new Hono<AppEnv>();
-  const agentRateBuckets = new Map<string, AgentRateBucket>();
-  const maxAgentRequestsPerMinute = deps.config.agentMaxPerMinute ?? 120;
+  router.onError(createGlobalErrorHandler(deps.logger));
+  const rateLimiter = options?.rateLimiter ?? new AgentRateLimiter(deps.config.agentMaxPerMinute ?? 120);
+  const trustedMcpDispatches = options?.trustedMcpDispatches;
+  const authMiddleware = requireAgentKey(deps);
 
-  router.use('/agent/*', requireAgentKey(deps));
   router.use('/agent/*', async (c, next) => {
-    const key = getAgentKey(c);
-    const now = Date.now();
-    if (agentRateBuckets.size > 500) {
-      for (const [k, b] of agentRateBuckets.entries()) {
-        if (now > b.resetAt) agentRateBuckets.delete(k);
-      }
-      while (agentRateBuckets.size >= MAX_AGENT_RATE_BUCKETS) {
-        const oldestKey = agentRateBuckets.keys().next().value;
-        if (!oldestKey) break;
-        agentRateBuckets.delete(oldestKey);
-      }
+    const trusted = trustedMcpDispatches?.get(c.req.raw);
+    if (trusted) {
+      c.set('agentKey', trusted.key);
+      c.set('traceId', trusted.traceId);
+      await next();
+      return;
     }
-
-    const bucket = agentRateBuckets.get(key.apiKeyId);
-    if (!bucket || now > bucket.resetAt) {
-      agentRateBuckets.set(key.apiKeyId, { count: 1, resetAt: now + AGENT_RATE_WINDOW_MS });
-    } else if (bucket.count >= maxAgentRequestsPerMinute) {
-      c.header('Retry-After', String(Math.max(1, Math.ceil((bucket.resetAt - now) / 1000))));
-      throw new AppError({
-        status: 429,
-        title: 'Agent Rate Limit Exceeded',
-        detail: `API key exceeded ${maxAgentRequestsPerMinute} requests per minute. Please retry after the Retry-After interval.`,
-        errorCode: 'RATE_LIMITED'
-      });
-    } else {
-      bucket.count += 1;
-    }
-
-    await next();
+    await authMiddleware(c, async () => {
+      const key = getAgentKey(c);
+      rateLimiter.consume(c, key.apiKeyId, 1);
+      await next();
+    });
   });
 
   async function resolveAssigneeByEmail(
@@ -465,11 +456,29 @@ export function createAgentRouter(deps: AppDeps): Hono<AppEnv> {
     return c.json({ items });
   });
 
+  // GET /api/v1/agent/templates (Built-in + workspace custom templates discovery; requires pages:read OR tasks:read)
+  router.get('/agent/templates', async (c) => {
+    const key = getAgentKey(c);
+    if (!key.scopes.includes('pages:read') && !key.scopes.includes('tasks:read')) {
+      throw new AppError({
+        status: 403,
+        title: 'Insufficient API Key Scope',
+        detail: "This API key requires either 'pages:read' or 'tasks:read' scope.",
+        errorCode: 'INSUFFICIENT_SCOPE'
+      });
+    }
+    const kind = parseTemplateKindFilter(c.req.query('kind'));
+    const items = await listWorkspaceTemplates(deps.db, key.workspaceId, kind);
+    return c.json({ items });
+  });
+
   // GET /api/v1/agent/tasks
   router.get('/agent/tasks', requireAgentScope('tasks:read'), async (c) => {
     const key = getAgentKey(c);
     const databaseId = c.req.query('databaseId')?.trim();
     const status = c.req.query('status')?.trim() || c.req.query('statusKey')?.trim();
+    const priority = c.req.query('priority')?.trim() || c.req.query('priorityKey')?.trim();
+    const qFilter = c.req.query('q')?.trim();
     const limitRaw = Number(c.req.query('limit') || 50);
     const limit = Number.isFinite(limitRaw) ? Math.min(100, Math.max(1, Math.trunc(limitRaw))) : 50;
 
@@ -487,6 +496,21 @@ export function createAgentRouter(deps: AppDeps): Hono<AppEnv> {
     if (status) {
       conditions.push(eq(databaseItems.statusKey, status));
     }
+    if (priority) {
+      conditions.push(eq(databaseItems.priorityKey, priority));
+    }
+    if (qFilter) {
+      const normRes = await deps.pool.query<{ unaccented: string }>(
+        'SELECT public.immutable_unaccent($1) AS unaccented',
+        [qFilter]
+      );
+      const unaccentQ = (normRes.rows[0]?.unaccented ?? qFilter).trim() || qFilter;
+      const escapedQ = unaccentQ.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+      const pattern = `%${escapedQ}%`;
+      conditions.push(
+        sql`(public.immutable_unaccent(${pages.title}) ILIKE ${pattern} ESCAPE '\\' OR public.immutable_unaccent(${pages.plainText}) ILIKE ${pattern} ESCAPE '\\')`
+      );
+    }
 
     const rows = await deps.db
       .select({
@@ -496,6 +520,7 @@ export function createAgentRouter(deps: AppDeps): Hono<AppEnv> {
         title: pages.title,
         statusKey: databaseItems.statusKey,
         priorityKey: databaseItems.priorityKey,
+        startDate: databaseItems.startDate,
         dueDate: databaseItems.dueDate,
         assigneeEmail: users.email,
         assigneeName: users.displayName,
@@ -519,6 +544,7 @@ export function createAgentRouter(deps: AppDeps): Hono<AppEnv> {
         title: r.title,
         statusKey: r.statusKey,
         priorityKey: r.priorityKey,
+        startDate: r.startDate ? r.startDate.toISOString() : null,
         dueDate: r.dueDate,
         assigneeEmail: r.assigneeEmail,
         assigneeName: r.assigneeName,
@@ -539,7 +565,9 @@ export function createAgentRouter(deps: AppDeps): Hono<AppEnv> {
       'Agent task payload failed validation.'
     );
     const requestHash = await computeAgentRequestHash('POST', '/api/v1/agent/tasks', {}, parsedRaw);
+    const parsedStartDate = parseValidIsoTimestamp(body.startDate, 'startDate');
     const parsedDueDate = parseValidDueDate(body.dueDate);
+    assertValidDateOrder(parsedStartDate ?? null, parsedDueDate ?? null);
 
     const doc = safeMarkdownToTipTapDoc(body.markdown);
     const plainText = extractPlainTextFromTipTap(doc);
@@ -705,6 +733,7 @@ export function createAgentRouter(deps: AppDeps): Hono<AppEnv> {
             statusKey: body.statusKey,
             priorityKey: body.priorityKey,
             assigneeId,
+            startDate: parsedStartDate ?? null,
             dueDate: parsedDueDate ?? null,
             position
           })
@@ -720,6 +749,7 @@ export function createAgentRouter(deps: AppDeps): Hono<AppEnv> {
             statusKey: item.statusKey,
             priorityKey: item.priorityKey,
             assigneeId: item.assigneeId,
+            startDate: item.startDate ? item.startDate.toISOString() : null,
             dueDate: item.dueDate,
             position: item.position,
             contentJson: page.contentJson,
@@ -771,7 +801,9 @@ export function createAgentRouter(deps: AppDeps): Hono<AppEnv> {
       'Task update payload failed validation.'
     );
     const requestHash = await computeAgentRequestHash('PATCH', '/api/v1/agent/tasks/:taskId', { taskId }, parsedRaw);
+    const parsedStartDate = parseValidIsoTimestamp(body.startDate, 'startDate');
     const parsedDueDate = parseValidDueDate(body.dueDate);
+    assertValidDateOrder(parsedStartDate ?? null, parsedDueDate ?? null);
 
     const outcome = await runIdempotentAgentTx({
       db: deps.db,
@@ -878,7 +910,9 @@ export function createAgentRouter(deps: AppDeps): Hono<AppEnv> {
             id: databaseItems.id,
             databaseId: databaseItems.databaseId,
             pageId: databaseItems.pageId,
-            statusKey: databaseItems.statusKey
+            statusKey: databaseItems.statusKey,
+            startDate: databaseItems.startDate,
+            dueDate: databaseItems.dueDate
           })
           .from(databaseItems)
           .where(
@@ -900,6 +934,11 @@ export function createAgentRouter(deps: AppDeps): Hono<AppEnv> {
         if (lockedStatusSet !== null && !lockedStatusSet.includes(lockedItem.statusKey)) {
           throw new RetrySpaceLockError();
         }
+
+        // Enforce effective startDate <= dueDate against locked existing DB row before any rebalance or UPDATE
+        const nextStartDate = body.startDate !== undefined ? (parsedStartDate ?? null) : lockedItem.startDate;
+        const nextDueDate = body.dueDate !== undefined ? (parsedDueDate ?? null) : lockedItem.dueDate;
+        assertValidDateOrder(nextStartDate, nextDueDate);
 
         // Fast pre-check of page lock status before running Level 9 rebalance (re-verified under Level 10 FOR UPDATE below)
         const peekPageRows = await tx
@@ -978,6 +1017,7 @@ export function createAgentRouter(deps: AppDeps): Hono<AppEnv> {
         }
         if (body.priorityKey !== undefined) itemPatch.priorityKey = body.priorityKey;
         if (assigneeId !== undefined) itemPatch.assigneeId = assigneeId;
+        if (body.startDate !== undefined) itemPatch.startDate = parsedStartDate ?? null;
         if (body.dueDate !== undefined) itemPatch.dueDate = parsedDueDate ?? null;
 
         // Step 5 (Level 10): Lock backing page FOR UPDATE AFTER all Level 9 database_items locks/rebalance complete
@@ -1050,9 +1090,11 @@ export function createAgentRouter(deps: AppDeps): Hono<AppEnv> {
           nextPageVersion = p[0]!.rowVersion;
         }
 
+        const updatedRow = updatedItem[0]!;
         const payload = {
           task: {
-            ...updatedItem[0]!,
+            ...updatedRow,
+            startDate: updatedRow.startDate ? updatedRow.startDate.toISOString() : null,
             pageId: existing.pageId,
             title: body.title ?? existing.title,
             contentJson: nextDoc ?? existing.contentJson
@@ -1111,6 +1153,7 @@ export function createAgentRouter(deps: AppDeps): Hono<AppEnv> {
     const key = getAgentKey(c);
     const spaceId = c.req.query('spaceId')?.trim();
     const parentPageId = c.req.query('parentPageId')?.trim();
+    const qFilter = c.req.query('q')?.trim();
     const limitRaw = Number(c.req.query('limit') || 50);
     const limit = Number.isFinite(limitRaw) ? Math.min(100, Math.max(1, Math.trunc(limitRaw))) : 50;
 
@@ -1127,6 +1170,18 @@ export function createAgentRouter(deps: AppDeps): Hono<AppEnv> {
     if (parentPageId) {
       assertUuid(parentPageId, 'parentPageId');
       conditions.push(eq(pages.parentPageId, parentPageId));
+    }
+    if (qFilter) {
+      const normRes = await deps.pool.query<{ unaccented: string }>(
+        'SELECT public.immutable_unaccent($1) AS unaccented',
+        [qFilter]
+      );
+      const unaccentQ = (normRes.rows[0]?.unaccented ?? qFilter).trim() || qFilter;
+      const escapedQ = unaccentQ.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+      const pattern = `%${escapedQ}%`;
+      conditions.push(
+        sql`(public.immutable_unaccent(${pages.title}) ILIKE ${pattern} ESCAPE '\\' OR public.immutable_unaccent(${pages.plainText}) ILIKE ${pattern} ESCAPE '\\')`
+      );
     }
 
     const rows = await deps.db

@@ -729,6 +729,7 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
           statusKey: databaseItems.statusKey,
           priorityKey: databaseItems.priorityKey,
           assigneeId: databaseItems.assigneeId,
+          startDate: databaseItems.startDate,
           dueDate: databaseItems.dueDate,
           rowVersion: databaseItems.rowVersion
         })
@@ -771,7 +772,12 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
     ]);
 
     const linked = linkedItem[0] ?? null;
-    let databaseItem: (NonNullable<typeof linked> & { customValues: Record<string, unknown> }) | null = null;
+    let databaseItem:
+      | (Omit<NonNullable<typeof linked>, 'startDate'> & {
+          startDate: string | null;
+          customValues: Record<string, unknown>;
+        })
+      | null = null;
     let dbProps: Array<typeof databaseProperties.$inferSelect> = [];
 
     if (linked) {
@@ -785,6 +791,7 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
       ]);
       databaseItem = {
         ...linked,
+        startDate: linked.startDate ? linked.startDate.toISOString() : null,
         customValues: customMap.get(linked.id) ?? {}
       };
       dbProps = loadedProps;

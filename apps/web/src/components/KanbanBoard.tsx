@@ -48,12 +48,30 @@ interface KanbanBoardProps {
 }
 
 const COLUMN_DOT_COLORS: Record<SelectOptionDto['color'], string> = {
-  slate: 'bg-slate-400',
-  blue: 'bg-blue-600',
-  amber: 'bg-amber-500',
-  purple: 'bg-purple-600',
-  emerald: 'bg-emerald-600',
-  rose: 'bg-rose-600'
+  slate: 'bg-[#8c8980]',
+  blue: 'bg-[#2383e2]',
+  amber: 'bg-[#d08722]',
+  purple: 'bg-[#7c53c2]',
+  emerald: 'bg-[#1b7f4d]',
+  rose: 'bg-[#d9483b]'
+};
+
+const COLUMN_SURFACE_STYLES: Record<SelectOptionDto['color'], string> = {
+  slate: 'border-[#e8e7e3] bg-[#f7f7f5]',
+  blue: 'border-[#ddeaf7] bg-[#f4f8fc]',
+  amber: 'border-[#efe2c6] bg-[#fbf8f0]',
+  purple: 'border-[#e6ddf5] bg-[#f8f5fc]',
+  emerald: 'border-[#d6ebe0] bg-[#f3faf6]',
+  rose: 'border-[#f3dad7] bg-[#fdf5f5]'
+};
+
+const COLUMN_PILL_STYLES: Record<SelectOptionDto['color'], string> = {
+  slate: 'bg-[#eceae4] text-[#4c4a44]',
+  blue: 'bg-[#e3effb] text-[#175ea8]',
+  amber: 'bg-[#f7ebd3] text-[#8a4d0e]',
+  purple: 'bg-[#ede5fa] text-[#5e349c]',
+  emerald: 'bg-[#e1f3e9] text-[#15663d]',
+  rose: 'bg-[#fae6e4] text-[#a92f25]'
 };
 
 function TaskCardContent({
@@ -71,9 +89,18 @@ function TaskCardContent({
   onSelect?: () => void;
   dragHandleProps?: React.HTMLAttributes<HTMLButtonElement>;
 }) {
+  const startDisplay = formatDateOnlyVi(item.startDate);
   const dueYmd = extractDateOnlyInput(item.dueDate);
   const dueDisplay = formatDateOnlyVi(item.dueDate);
   const isOverdue = Boolean(dueYmd && item.statusKey !== 'done' && dueYmd < getLocalTodayYmd());
+  const dateChipText =
+    startDisplay && dueDisplay
+      ? `${startDisplay} → ${dueDisplay}`
+      : dueDisplay
+        ? dueDisplay
+        : startDisplay
+          ? `Từ ${startDisplay}`
+          : '';
 
   return (
     <div className="space-y-2.5">
@@ -82,7 +109,7 @@ function TaskCardContent({
           <button
             type="button"
             onClick={onSelect}
-            className="min-w-0 flex-1 break-words text-left text-sm font-medium leading-snug text-ink hover:text-accent focus:outline-none focus-visible:underline"
+            className="min-w-0 flex-1 break-words text-left text-sm font-medium leading-snug text-ink transition-colors hover:text-accent focus:outline-none focus-visible:underline"
           >
             {item.title}
           </button>
@@ -90,15 +117,15 @@ function TaskCardContent({
           <span className="min-w-0 flex-1 break-words text-sm font-medium leading-snug text-ink">{item.title}</span>
         )}
         <div className="flex shrink-0 items-center gap-1">
-          {item.isLocked && <Lock className="h-3.5 w-3.5 text-warning" aria-label="Task bị khóa" />}
+          {item.isLocked && <Lock className="h-3.5 w-3.5 text-warning" strokeWidth={1.6} aria-label="Task bị khóa" />}
           {canWrite && !item.isLocked && !dndDisabled && dragHandleProps && (
             <button
               type="button"
               aria-label={`Kéo thẻ ${item.title}`}
-              className="inline-flex h-9 w-9 sm:h-6 sm:w-6 items-center justify-center rounded text-muted hover:bg-surface-hover hover:text-ink cursor-grab active:cursor-grabbing touch-none"
+              className="inline-flex h-9 w-9 sm:h-6 sm:w-6 items-center justify-center rounded text-muted transition-colors hover:bg-surface-hover hover:text-ink cursor-grab active:cursor-grabbing touch-none"
               {...dragHandleProps}
             >
-              <GripVertical className="h-3.5 w-3.5" />
+              <GripVertical className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>
           )}
         </div>
@@ -107,22 +134,22 @@ function TaskCardContent({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           {priorityOpt && <Badge color={priorityOpt.color}>{priorityOpt.label}</Badge>}
-          {dueDisplay && (
+          {dateChipText && (
             <span
-              className={`inline-flex items-center gap-1 text-[11px] font-medium ${
-                isOverdue ? 'text-danger' : 'text-muted'
+              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium tabular-nums ${
+                isOverdue ? 'bg-danger-soft text-danger' : 'bg-surface text-muted'
               }`}
             >
-              <Calendar className="h-3 w-3" />
-              {dueDisplay}
+              <Calendar className="h-3 w-3 shrink-0" strokeWidth={1.6} />
+              <span>{dateChipText}</span>
             </span>
           )}
         </div>
 
         <div className="flex items-center gap-2">
           {item.openCommentCount > 0 && (
-            <span className="inline-flex items-center gap-0.5 text-[11px] text-muted" title="Bình luận đang mở">
-              <MessageSquare className="h-3 w-3" />
+            <span className="inline-flex items-center gap-0.5 text-[11px] text-muted tabular-nums" title="Bình luận đang mở">
+              <MessageSquare className="h-3 w-3" strokeWidth={1.6} />
               {item.openCommentCount}
             </span>
           )}
@@ -169,7 +196,7 @@ function SortableTaskCard({
       ref={setNodeRef}
       style={style}
       data-testid={`kanban-card-${item.id}`}
-      className="rounded-xl border border-line bg-bg p-3 shadow-xs transition-all hover:border-accent/60 hover:shadow-sm"
+      className="rounded-lg border border-line/90 bg-bg p-3 shadow-[0_1px_2px_rgba(47,45,40,0.06)] transition-colors transition-shadow hover:border-border-ui hover:shadow-[0_2px_6px_rgba(47,45,40,0.08)]"
     >
       <TaskCardContent
         item={item}
@@ -257,14 +284,22 @@ function KanbanColumn({
       ref={setNodeRef}
       data-testid={`kanban-col-${status.key}`}
       className={`flex w-72 shrink-0 flex-col rounded-xl border p-2.5 transition-colors ${
-        isOver ? 'border-accent bg-accent-soft/40' : 'border-line bg-surface'
+        isOver
+          ? 'border-accent bg-accent-soft/60'
+          : (COLUMN_SURFACE_STYLES[status.color] ?? COLUMN_SURFACE_STYLES.slate)
       }`}
     >
       <div className="mb-2.5 flex items-center justify-between px-1">
-        <div className="flex items-center gap-2">
-          <span className={`h-2.5 w-2.5 rounded-full ${COLUMN_DOT_COLORS[status.color]}`} />
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-ink">{status.label}</h3>
-          <span className="rounded-full bg-bg px-2 py-0.5 text-[11px] font-semibold text-muted border border-line">
+        <div className="flex min-w-0 items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-xs font-medium ${
+              COLUMN_PILL_STYLES[status.color] ?? COLUMN_PILL_STYLES.slate
+            }`}
+          >
+            <span className={`h-2 w-2 shrink-0 rounded-full ${COLUMN_DOT_COLORS[status.color]}`} />
+            <h3 className="truncate">{status.label}</h3>
+          </span>
+          <span className="text-xs font-medium text-muted tabular-nums">
             {columnItems.length}
           </span>
         </div>
@@ -273,9 +308,9 @@ function KanbanColumn({
             type="button"
             aria-label={`Thêm task vào cột ${status.label}`}
             onClick={() => setAdding(true)}
-            className="inline-flex h-9 w-9 sm:h-7 sm:w-7 items-center justify-center rounded text-muted hover:bg-surface-hover hover:text-ink"
+            className="inline-flex h-9 w-9 sm:h-7 sm:w-7 items-center justify-center rounded text-muted transition-colors hover:bg-bg/80 hover:text-ink"
           >
-            <Plus className="h-3.5 w-3.5" />
+            <Plus className="h-3.5 w-3.5" strokeWidth={1.6} />
           </button>
         )}
       </div>
@@ -359,9 +394,9 @@ function KanbanColumn({
             <button
               type="button"
               onClick={() => setAdding(true)}
-              className="flex min-h-[36px] sm:min-h-0 w-full items-center gap-1.5 rounded-lg px-2 py-2 sm:py-1.5 text-xs font-medium text-muted hover:bg-surface-hover hover:text-ink"
+              className="flex min-h-[36px] sm:min-h-0 w-full items-center gap-1.5 rounded-md px-2 py-2 sm:py-1.5 text-xs font-medium text-muted transition-colors hover:bg-bg/75 hover:text-ink"
             >
-              <Plus className="h-3.5 w-3.5" />
+              <Plus className="h-3.5 w-3.5" strokeWidth={1.6} />
               <span>Thêm task</span>
             </button>
           )}

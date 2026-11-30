@@ -43,7 +43,7 @@ const MIME_TYPES: Record<string, string> = {
 const STATIC_ASSET_EXT_REGEX =
   /\.(js|mjs|cjs|css|map|json|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|txt|xml|webmanifest)$/i;
 
-const RESERVED_API_PREFIXES = ['/api', '/ws', '/health', '/openapi.json'] as const;
+const RESERVED_API_PREFIXES = ['/api', '/ws', '/health', '/openapi.json', '/mcp'] as const;
 
 function isReservedServerPath(pathname: string): boolean {
   for (const prefix of RESERVED_API_PREFIXES) {

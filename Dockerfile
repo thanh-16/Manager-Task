@@ -9,10 +9,11 @@ WORKDIR /app
 
 COPY package.json package-lock.json ./
 COPY packages/shared/package.json ./packages/shared/package.json
+COPY packages/mcp/package.json ./packages/mcp/package.json
 COPY apps/api/package.json ./apps/api/package.json
 COPY apps/web/package.json ./apps/web/package.json
 
-RUN npm ci --include-workspace-root --no-audit --no-fund \
+RUN npm ci --workspace=@teamdesk/shared --workspace=@teamdesk/api --workspace=@teamdesk/web --include-workspace-root --no-audit --no-fund \
     && npm cache clean --force
 
 # ---------------------------------------------------------------------------
@@ -64,12 +65,13 @@ USER node
 
 COPY --chown=node:node package.json package-lock.json ./
 COPY --chown=node:node packages/shared/package.json ./packages/shared/package.json
+COPY --chown=node:node packages/mcp/package.json ./packages/mcp/package.json
 COPY --chown=node:node apps/api/package.json ./apps/api/package.json
 COPY --chown=node:node apps/web/package.json ./apps/web/package.json
 
 RUN npm ci --omit=dev --workspace=@teamdesk/shared --workspace=@teamdesk/api --include-workspace-root --no-audit --no-fund \
     && npm cache clean --force \
-    && rm -rf apps/web
+    && rm -rf apps/web packages/mcp
 
 COPY --from=builder --chown=node:node /app/packages/shared/dist ./packages/shared/dist
 COPY --from=builder --chown=node:node /app/apps/api/dist ./apps/api/dist

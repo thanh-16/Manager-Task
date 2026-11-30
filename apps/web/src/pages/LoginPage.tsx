@@ -81,13 +81,13 @@ export function LoginPage() {
 
   return (
     <div className="flex min-h-full items-center justify-center bg-surface px-4 py-12">
-      <div className="w-full max-w-md rounded-2xl border border-line bg-bg p-8 shadow-sm">
+      <div className="w-full max-w-md rounded-2xl border border-line bg-bg p-8 shadow-[0_2px_10px_rgba(47,45,40,0.06)]">
         <div className="mb-6 flex items-center gap-3">
-          <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-accent text-sm font-bold text-white">
+          <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-ink text-sm font-semibold text-bg">
             TD
           </span>
           <div>
-            <h1 className="text-xl font-bold tracking-tight text-ink">TeamDesk</h1>
+            <h1 className="text-xl font-semibold tracking-tight text-ink">TeamDesk</h1>
             <p className="text-xs text-muted">Không gian tài liệu &amp; quản lý Task nội bộ</p>
           </div>
         </div>
@@ -104,7 +104,7 @@ export function LoginPage() {
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label htmlFor="login-email" className="mb-1.5 block text-xs font-semibold text-ink">
+            <label htmlFor="login-email" className="mb-1.5 block text-xs font-medium text-ink">
               Email nội bộ
             </label>
             <input
@@ -115,12 +115,12 @@ export function LoginPage() {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="name@teamdesk.local"
-              className="w-full rounded-lg border border-border-ui/60 bg-bg px-3.5 py-2.5 text-sm text-ink placeholder:text-muted focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
+              className="w-full rounded-lg border border-border-ui/70 bg-bg px-3.5 py-2.5 text-sm text-ink placeholder:text-muted focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
             />
           </div>
 
           <div>
-            <label htmlFor="login-password" className="mb-1.5 block text-xs font-semibold text-ink">
+            <label htmlFor="login-password" className="mb-1.5 block text-xs font-medium text-ink">
               Mật khẩu
             </label>
             <input
@@ -131,12 +131,12 @@ export function LoginPage() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Nhập mật khẩu"
-              className="w-full rounded-lg border border-border-ui/60 bg-bg px-3.5 py-2.5 text-sm text-ink placeholder:text-muted focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
+              className="w-full rounded-lg border border-border-ui/70 bg-bg px-3.5 py-2.5 text-sm text-ink placeholder:text-muted focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
             />
           </div>
 
           <div>
-            <label htmlFor="login-workspace-slug" className="mb-1.5 block text-xs font-semibold text-muted">
+            <label htmlFor="login-workspace-slug" className="mb-1.5 block text-xs font-medium text-muted">
               Workspace Slug <span className="font-normal">(tùy chọn)</span>
             </label>
             <input
@@ -146,24 +146,24 @@ export function LoginPage() {
               value={workspaceSlug}
               onChange={(e) => setWorkspaceSlug(e.target.value)}
               placeholder="Để trống để vào workspace mặc định"
-              className="w-full rounded-lg border border-border-ui/40 bg-bg px-3.5 py-2 text-sm text-ink placeholder:text-muted focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
+              className="w-full rounded-lg border border-line bg-bg px-3.5 py-2 text-sm text-ink placeholder:text-muted focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20"
             />
           </div>
 
           <button
             type="submit"
             disabled={submitting}
-            className="flex w-full items-center justify-center gap-2 rounded-lg bg-accent px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-accent-hover disabled:opacity-60"
+            className="flex w-full items-center justify-center gap-2 rounded-lg bg-accent px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-accent-hover disabled:opacity-60"
           >
             <span>{submitting ? 'Đang đăng nhập...' : 'Đăng nhập vào Workspace'}</span>
-            <ArrowRight className="h-4 w-4" />
+            <ArrowRight className="h-4 w-4" strokeWidth={1.6} />
           </button>
         </form>
 
         {showDemoAccounts && (
           <div className="mt-6 border-t border-line pt-5">
-            <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-muted">
-              <ShieldCheck className="h-3.5 w-3.5 text-accent" />
+            <div className="mb-2.5 flex items-center gap-1.5 text-xs font-medium text-muted">
+              <ShieldCheck className="h-3.5 w-3.5 text-accent" strokeWidth={1.6} />
               <span>Điền nhanh tài khoản thử nghiệm theo vai trò:</span>
             </div>
             <div className="grid grid-cols-3 gap-2">
@@ -176,7 +176,7 @@ export function LoginPage() {
                     setPassword(acc.pass);
                     setErrorMsg(null);
                   }}
-                  className="min-h-[36px] sm:min-h-0 rounded-lg border border-line bg-surface px-2.5 py-2 sm:py-1.5 text-xs font-medium text-ink transition-colors hover:border-accent hover:bg-accent-soft hover:text-accent"
+                  className="min-h-[36px] sm:min-h-0 rounded-lg border border-line bg-surface px-2.5 py-2 sm:py-1.5 text-xs font-medium text-ink transition-colors hover:border-border-ui hover:bg-surface-hover"
                 >
                   {acc.label}
                 </button>
