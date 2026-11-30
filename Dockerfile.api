@@ -1,0 +1,63 @@
+# syntax=docker/dockerfile:1.7
+# TeamDesk API — Production Multi-Stage Image (Node.js 22 Alpine, Non-Root)
+
+# ---------------------------------------------------------------------------
+# Stage 1: Install workspace build dependencies (cached by lockfile/manifests)
+# ---------------------------------------------------------------------------
+FROM node:22-alpine AS deps
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+COPY packages/shared/package.json ./packages/shared/package.json
+COPY apps/api/package.json ./apps/api/package.json
+COPY apps/web/package.json ./apps/web/package.json
+
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --workspace=@teamdesk/shared --workspace=@teamdesk/api --include-workspace-root
+
+# ---------------------------------------------------------------------------
+# Stage 2: Compile @teamdesk/shared and @teamdesk/api TypeScript sources
+# Inherits both root and nested workspace node_modules from deps stage.
+# ---------------------------------------------------------------------------
+FROM deps AS builder
+WORKDIR /app
+
+COPY tsconfig.base.json ./
+COPY packages/shared ./packages/shared
+COPY apps/api ./apps/api
+
+RUN npm run build -w packages/shared && npm run build -w apps/api
+
+# ---------------------------------------------------------------------------
+# Stage 3: Minimal hardened production runtime (non-root user `node`)
+# Installs production-only dependencies as `node` preserving nested workspace
+# node_modules (e.g. packages/shared/node_modules/zod) with zero devDependencies.
+# ---------------------------------------------------------------------------
+FROM node:22-alpine AS runner
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV API_PORT=4000
+
+RUN chown node:node /app
+USER node
+
+COPY --chown=node:node package.json package-lock.json ./
+COPY --chown=node:node packages/shared/package.json ./packages/shared/package.json
+COPY --chown=node:node apps/api/package.json ./apps/api/package.json
+COPY --chown=node:node apps/web/package.json ./apps/web/package.json
+
+RUN --mount=type=cache,uid=1000,gid=1000,target=/home/node/.npm \
+    npm ci --omit=dev --workspace=@teamdesk/shared --workspace=@teamdesk/api --include-workspace-root \
+    && rm -rf apps/web
+
+COPY --from=builder --chown=node:node /app/packages/shared/dist ./packages/shared/dist
+COPY --from=builder --chown=node:node /app/apps/api/dist ./apps/api/dist
+COPY --chown=node:node apps/api/drizzle ./apps/api/drizzle
+
+EXPOSE 4000
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.API_PORT || 4000) + '/health').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"]
+
+CMD ["node", "apps/api/dist/server.js"]

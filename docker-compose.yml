@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: teamdesk_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-teamdesk}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-teamdesk_dev_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-teamdesk}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - teamdesk_pgdata:/var/lib/postgresql/data
+      - ./infra/init-test-db.sql:/docker-entrypoint-initdb.d/01-init-test-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-teamdesk} -d ${POSTGRES_DB:-teamdesk}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  teamdesk_pgdata:

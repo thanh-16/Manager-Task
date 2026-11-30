@@ -1,0 +1,160 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    mem_limit: 1g
+    cpus: "1.0"
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-teamdesk}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in environment or .env}
+      POSTGRES_DB: ${POSTGRES_DB:-teamdesk}
+    volumes:
+      - teamdesk_prod_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-teamdesk} -d ${POSTGRES_DB:-teamdesk}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - teamdesk_internal
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    image: teamdesk-api:prod
+    restart: "no"
+    mem_limit: 512m
+    cpus: "1.0"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command: ["node", "apps/api/dist/db/migrate.js"]
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_USER:-teamdesk}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in environment or .env}@postgres:5432/${POSTGRES_DB:-teamdesk}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - teamdesk_internal
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    image: teamdesk-api:prod
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: "1.0"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      NODE_ENV: production
+      API_PORT: 4000
+      DATABASE_URL: postgresql://${POSTGRES_USER:-teamdesk}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in environment or .env}@postgres:5432/${POSTGRES_DB:-teamdesk}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set (minimum 32 characters)}
+      CORS_ORIGIN: ${CORS_ORIGIN:?CORS_ORIGIN must be set (e.g. https://teamdesk.example.com)}
+      TRUST_PROXY: ${TRUST_PROXY:-true}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      ALLOW_INSECURE_COOKIES: ${ALLOW_INSECURE_COOKIES:-false}
+      ENABLE_OPENAPI: ${ENABLE_OPENAPI:-false}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DB_POOL_MAX: ${DB_POOL_MAX:-15}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4000/health').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - teamdesk_internal
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+      args:
+        VITE_API_URL: ${VITE_API_URL:-}
+        VITE_WS_URL: ${VITE_WS_URL:-}
+        VITE_ENABLE_DEMO_ACCOUNTS: "false"
+    image: teamdesk-web:prod
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: "0.5"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${WEB_BIND_HOST:-127.0.0.1}:${WEB_PUBLIC_PORT:-8088}:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:8080/nginx-health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - teamdesk_internal
+
+  caddy:
+    image: caddy:2.9-alpine
+    profiles:
+      - tls
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: "0.5"
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      TEAMDESK_DOMAIN: ${TEAMDESK_DOMAIN:-localhost}
+    volumes:
+      - ./infra/Caddyfile:/etc/caddy/Caddyfile:ro
+      - teamdesk_caddy_data:/data
+      - teamdesk_caddy_config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    networks:
+      - teamdesk_internal
+
+volumes:
+  teamdesk_prod_pgdata:
+  teamdesk_caddy_data:
+  teamdesk_caddy_config:
+
+networks:
+  teamdesk_internal:
+    driver: bridge

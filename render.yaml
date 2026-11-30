@@ -1,0 +1,43 @@
+# Render Blueprint — TeamDesk Workspace (Unified Web SPA + REST API + Realtime WebSocket)
+# Recommended Database: Neon Free PostgreSQL (region: AWS Asia Pacific Singapore ap-southeast-1)
+# so your database never expires and stays in the same region as Render Singapore.
+
+services:
+  - type: web
+    name: teamdesk-workspace
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "10000"
+      - key: STATIC_WEB_DIR
+        value: /app/apps/web/dist
+      - key: AUTO_MIGRATE
+        value: "true"
+      - key: TRUST_PROXY
+        value: "true"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: ENABLE_OPENAPI
+        value: "false"
+      - key: DB_POOL_MAX
+        value: "10"
+      - key: LOG_LEVEL
+        value: info
+      - key: JWT_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: BOOTSTRAP_ADMIN_EMAIL
+        sync: false
+      - key: BOOTSTRAP_ADMIN_PASSWORD
+        sync: false
+      - key: BOOTSTRAP_ADMIN_NAME
+        value: Workspace Admin
+      - key: BOOTSTRAP_WORKSPACE_NAME
+        value: TeamDesk Workspace

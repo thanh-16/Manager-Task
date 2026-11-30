@@ -1,0 +1,46 @@
+# Dependencies
+node_modules
+**/node_modules
+
+# Version control
+.git
+.gitignore
+
+# Secrets & local environment files (NEVER bake into images, root or nested workspaces)
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Build outputs & caches
+dist
+**/dist
+build
+**/build
+.vite
+**/.vite
+.turbo
+**/.turbo
+
+# Tests, coverage & E2E artifacts
+e2e
+e2e_out
+coverage
+**/coverage
+playwright-report
+test-results
+__pycache__
+**/__pycache__
+*.pyc
+
+# Logs & backups
+*.log
+npm-debug.log*
+backups
+*.dump
+*.sql.gz
+
+# Docker & documentation files not needed during image build
+Dockerfile*
+docker-compose*.yml
+*.md
