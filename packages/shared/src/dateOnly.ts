@@ -50,3 +50,49 @@ export function formatDateOnlyVi(value: string | null | undefined): string {
   const parts = parseValidDateParts(value);
   return parts ? `${parts[2]}/${parts[1]}/${parts[0]}` : '';
 }
+
+const UTC_PLUS_7_OFFSET_MS = 7 * 60 * 60 * 1000;
+
+/**
+ * Returns today's calendar date (`YYYY-MM-DD`) in Asia/Ho_Chi_Minh (UTC+7),
+ * independent of the host/browser local timezone.
+ */
+export function getTodayDateOnlyUtc7(now: Date = new Date()): string {
+  const shifted = new Date(now.getTime() + UTC_PLUS_7_OFFSET_MS);
+  const y = String(shifted.getUTCFullYear()).padStart(4, '0');
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(shifted.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Adds a signed integer number of calendar days to a `YYYY-MM-DD` (or ISO) string
+ * using pure UTC calendar math (leap-year and month/year-boundary safe).
+ * Returns the original string if invalid.
+ */
+export function addDaysDateOnly(ymd: string, deltaDays: number): string {
+  const parts = parseValidDateParts(ymd);
+  if (!parts || !Number.isFinite(deltaDays)) return ymd;
+  const dt = new Date(
+    Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]) + Math.trunc(deltaDays))
+  );
+  const y = String(dt.getUTCFullYear()).padStart(4, '0');
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Computes the inclusive ISO-8601 week bounds (Monday..Sunday) containing `ymd`.
+ */
+export function getIsoWeekBoundsDateOnly(ymd: string): { weekStart: string; weekEnd: string } {
+  const parts = parseValidDateParts(ymd);
+  if (!parts) return { weekStart: ymd, weekEnd: ymd };
+  const normalized = `${parts[0]}-${parts[1]}-${parts[2]}`;
+  const dt = new Date(Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])));
+  const daysSinceMonday = (dt.getUTCDay() + 6) % 7; // Mon=0..Sun=6
+  const weekStart = addDaysDateOnly(normalized, -daysSinceMonday);
+  const weekEnd = addDaysDateOnly(weekStart, 6);
+  return { weekStart, weekEnd };
+}
+

@@ -1,13 +1,28 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { AlertCircle, CheckCircle2, Edit3, MessageSquare, RotateCcw, Send, Trash2, X } from 'lucide-react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { AlertCircle, CheckCircle2, Edit3, MessageSquare, Quote, RotateCcw, Send, Trash2, X } from 'lucide-react';
 import { ApiClientError, api, type CommentDto } from '../lib/api';
+import { usePageComments } from '../hooks/usePageComments';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 import { getInitials } from './Badge';
 
-const COMMENTS_PAGE_SIZE = 50;
+export interface CommentThreadProps {
+  pageId: string;
+  activeAnchorId?: string | null;
+  highlightedCommentId?: string | null;
+  onSelectAnchor?: (anchorId: string) => void;
+  onDeleteCommentSuccess?: (deletedComment: CommentDto) => void;
+  hideTopBorder?: boolean;
+}
 
-export function CommentThread({ pageId }: { pageId: string }) {
+export function CommentThread({
+  pageId,
+  activeAnchorId = null,
+  highlightedCommentId = null,
+  onSelectAnchor,
+  onDeleteCommentSuccess,
+  hideTopBorder = false
+}: CommentThreadProps) {
   const session = useWorkspaceStore((s) => s.session);
   const canWrite = session?.role === 'admin' || session?.role === 'member';
   const queryClient = useQueryClient();
@@ -23,6 +38,8 @@ export function CommentThread({ pageId }: { pageId: string }) {
   const currentPageIdRef = useRef(pageId);
   currentPageIdRef.current = pageId;
   const mountedRef = useRef(true);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const lastScrolledHighlightRef = useRef<string | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -38,25 +55,23 @@ export function CommentThread({ pageId }: { pageId: string }) {
     setEditingBody('');
     setConfirmDeleteId(null);
     setCommentError(null);
+    lastScrolledHighlightRef.current = null;
   }, [pageId]);
 
-  const commentsQuery = useInfiniteQuery({
-    queryKey: ['comments', pageId],
-    initialPageParam: 0,
-    queryFn: ({ pageParam }) =>
-      api.listComments(pageId, { limit: COMMENTS_PAGE_SIZE, offset: pageParam }),
-    getNextPageParam: (lastPage, allPages) => {
-      const lastItems = Array.isArray(lastPage?.items) ? lastPage.items : [];
-      if (!lastPage?.hasMore || lastItems.length === 0) return undefined;
-      return allPages.reduce((sum, p) => sum + (Array.isArray(p?.items) ? p.items.length : 0), 0);
-    },
-    enabled: Boolean(pageId)
-  });
+  const {
+    query: commentsQuery,
+    commentById,
+    childrenByParent,
+    roots,
+    openCount,
+    resolvedRootCount
+  } = usePageComments(pageId);
 
   const invalidateCommentTargets = (targetPageId: string) => {
     void queryClient.invalidateQueries({ queryKey: ['comments', targetPageId] });
     void queryClient.invalidateQueries({ queryKey: ['database'] });
     void queryClient.invalidateQueries({ queryKey: ['database-item'] });
+    void queryClient.invalidateQueries({ queryKey: ['activity'] });
   };
 
   const createMutation = useMutation({
@@ -102,10 +117,12 @@ export function CommentThread({ pageId }: { pageId: string }) {
   });
 
   const deleteMutation = useMutation({
-    mutationFn: ({ id }: { id: string; targetPageId: string }) => api.deleteComment(id),
+    mutationFn: ({ id }: { id: string; comment: CommentDto; targetPageId: string }) =>
+      api.deleteComment(id),
     onSuccess: (_res, vars) => {
       invalidateCommentTargets(vars.targetPageId);
       if (!mountedRef.current || currentPageIdRef.current !== vars.targetPageId) return;
+      onDeleteCommentSuccess?.(vars.comment);
       setConfirmDeleteId(null);
       if (replyTo === vars.id) setReplyTo(null);
       if (editingId === vars.id) {
@@ -134,81 +151,34 @@ export function CommentThread({ pageId }: { pageId: string }) {
     }
   });
 
-  const allComments = useMemo(() => {
-    const pages = commentsQuery.data?.pages ?? [];
-    const seen = new Set<string>();
-    const merged: CommentDto[] = [];
-    for (const page of pages) {
-      const pageItems = Array.isArray(page?.items) ? page.items : [];
-      for (const c of pageItems) {
-        if (!seen.has(c.id)) {
-          seen.add(c.id);
-          merged.push(c);
+  const visibleRoots = useMemo(
+    () => (showResolved ? roots : roots.filter((r) => !r.isResolved)),
+    [roots, showResolved]
+  );
+
+  // Auto-reveal & scroll to deep-linked comment (e.g. from /inbox notification)
+  useEffect(() => {
+    if (!highlightedCommentId) return;
+    const target = commentById.get(highlightedCommentId);
+    if (!target) return;
+    if (target.isResolved && !showResolved) {
+      setShowResolved(true);
+      return;
+    }
+    if (lastScrolledHighlightRef.current === highlightedCommentId) return;
+    lastScrolledHighlightRef.current = highlightedCommentId;
+    window.requestAnimationFrame(() => {
+      const container = sectionRef.current;
+      if (!container) return;
+      const cards = container.querySelectorAll<HTMLElement>('[data-comment-id]');
+      for (const el of cards) {
+        if (el.getAttribute('data-comment-id') === highlightedCommentId) {
+          el.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+          break;
         }
       }
-    }
-    return merged;
-  }, [commentsQuery.data?.pages]);
-
-  const { commentById, childrenByParent, openCount, resolvedRootCount, visibleRoots } = useMemo(() => {
-    const byId = new Map<string, CommentDto>(allComments.map((c) => [c.id, c]));
-    const childrenMap = new Map<string, CommentDto[]>();
-    const rootList: CommentDto[] = [];
-
-    for (const c of allComments) {
-      if (c.parentCommentId && byId.has(c.parentCommentId)) {
-        const list = childrenMap.get(c.parentCommentId);
-        if (list) list.push(c);
-        else childrenMap.set(c.parentCommentId, [c]);
-      } else {
-        rootList.push(c);
-      }
-    }
-
-    const reachable = new Set<string>();
-    const markReachable = (start: CommentDto) => {
-      const stack: CommentDto[] = [start];
-      while (stack.length > 0) {
-        const curr = stack.pop()!;
-        if (reachable.has(curr.id)) continue;
-        reachable.add(curr.id);
-        const kids = childrenMap.get(curr.id);
-        if (kids) {
-          for (const k of kids) {
-            if (!reachable.has(k.id)) stack.push(k);
-          }
-        }
-      }
-    };
-
-    for (const root of rootList) {
-      markReachable(root);
-    }
-    for (const c of allComments) {
-      if (!c.isResolved && !reachable.has(c.id)) {
-        rootList.push(c);
-        markReachable(c);
-      }
-    }
-    for (const c of allComments) {
-      if (!reachable.has(c.id)) {
-        rootList.push(c);
-        markReachable(c);
-      }
-    }
-
-    const open = rootList.filter((r) => !r.isResolved).length;
-    const resolvedRoots = rootList.filter((r) => r.isResolved).length;
-    const visible = showResolved ? rootList : rootList.filter((r) => !r.isResolved);
-
-    return {
-      commentById: byId,
-      childrenByParent: childrenMap,
-      openCount: open,
-      resolvedRootCount: resolvedRoots,
-      visibleRoots: visible
-    };
-  }, [allComments, showResolved]);
+    });
+  }, [highlightedCommentId, commentById, showResolved]);
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -229,10 +199,18 @@ export function CommentThread({ pageId }: { pageId: string }) {
     const isOrphanedReply = Boolean(c.parentCommentId && !commentById.has(c.parentCommentId));
     const indentClass = depth === 0 ? 'bg-bg' : depth === 1 ? 'ml-6 bg-surface' : 'ml-10 bg-surface';
 
+    const isActiveAnchor = Boolean(activeAnchorId && c.anchorId && c.anchorId === activeAnchorId);
+    const isHighlighted = Boolean(highlightedCommentId && c.id === highlightedCommentId);
+
     return (
       <React.Fragment key={c.id}>
         <div
-          className={`rounded-lg border border-line p-3 ${indentClass} ${c.isResolved ? 'opacity-65' : ''}`}
+          data-comment-id={c.id}
+          className={`rounded-lg border p-3 ${indentClass} ${c.isResolved ? 'opacity-65' : ''} ${
+            isActiveAnchor || isHighlighted
+              ? 'border-warning ring-2 ring-[var(--comment-card-active-ring)]'
+              : 'border-line'
+          }`}
         >
           <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
@@ -294,7 +272,7 @@ export function CommentThread({ pageId }: { pageId: string }) {
                       <button
                         type="button"
                         disabled={deleteMutation.isPending}
-                        onClick={() => deleteMutation.mutate({ id: c.id, targetPageId: pageId })}
+                        onClick={() => deleteMutation.mutate({ id: c.id, comment: c, targetPageId: pageId })}
                         className="inline-flex min-h-[36px] sm:min-h-0 items-center rounded bg-danger px-2.5 sm:px-2 py-1 sm:py-0.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
                       >
                         Xác nhận xóa
@@ -340,6 +318,18 @@ export function CommentThread({ pageId }: { pageId: string }) {
               </div>
             )}
           </div>
+
+          {c.anchorId && (
+            <button
+              type="button"
+              onClick={() => onSelectAnchor?.(c.anchorId!)}
+              className="mb-2 flex max-w-full items-center gap-1.5 rounded-md border-l-2 border-warning bg-surface px-2 py-1 text-left text-xs text-muted transition-colors hover:bg-surface-hover hover:text-ink"
+              title="Di chuyển tới đoạn văn bản được neo"
+            >
+              <Quote className="h-3 w-3 shrink-0 text-warning" aria-hidden="true" />
+              <span className="truncate italic">{c.anchorText || 'Đoạn văn bản đã neo'}</span>
+            </button>
+          )}
 
           {editingId === c.id ? (
             <div className="space-y-2 pt-1">
@@ -393,7 +383,11 @@ export function CommentThread({ pageId }: { pageId: string }) {
   }
 
   return (
-    <section aria-label="Bình luận" className="border-t border-line pt-6">
+    <section
+      ref={sectionRef}
+      aria-label="Bình luận"
+      className={hideTopBorder ? 'pt-3' : 'border-t border-line pt-6'}
+    >
       <div className="mb-4 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-sm font-semibold text-ink">
           <MessageSquare className="h-4 w-4 text-muted" />

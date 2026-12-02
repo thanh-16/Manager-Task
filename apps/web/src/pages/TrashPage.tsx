@@ -145,7 +145,7 @@ export function TrashPage() {
               setConfirmEmptyTrash(true);
             }}
             disabled={emptyTrashMutation.isPending}
-            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-danger/30 bg-danger-soft px-3.5 py-2 text-xs font-semibold text-danger hover:bg-red-100 disabled:opacity-50"
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-danger/30 bg-danger-soft px-3.5 py-2 text-xs font-semibold text-danger hover:bg-[var(--color-danger-hover)] disabled:opacity-50"
           >
             <Trash2 className="h-3.5 w-3.5" />
             <span>Dọn sạch thùng rác</span>
@@ -194,7 +194,7 @@ export function TrashPage() {
                 {databases.map((db) => (
                   <div key={db.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
                     <div className="flex min-w-0 items-center gap-3">
-                      {renderNodeIcon(db.icon, 'database', 'h-4 w-4 shrink-0 text-purple-600')}
+                      {renderNodeIcon(db.icon, 'database', 'h-4 w-4 shrink-0 text-[var(--color-purple)]')}
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
                           <span className="truncate text-sm font-medium text-ink">{db.name}</span>
@@ -225,7 +225,7 @@ export function TrashPage() {
                             setErrorMsg(null);
                             setConfirmDeleteTarget({ kind: 'database', id: db.id, label: db.name });
                           }}
-                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-danger/30 bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger hover:bg-red-100"
+                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-danger/30 bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger hover:bg-[var(--color-danger-hover)]"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                           <span>Xóa vĩnh viễn</span>
@@ -286,7 +286,7 @@ export function TrashPage() {
                             setErrorMsg(null);
                             setConfirmDeleteTarget({ kind: 'page', id: item.id, label: item.title });
                           }}
-                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-danger/30 bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger hover:bg-red-100"
+                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-danger/30 bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger hover:bg-[var(--color-danger-hover)]"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                           <span>Xóa vĩnh viễn</span>
@@ -306,7 +306,7 @@ export function TrashPage() {
           role="dialog"
           aria-modal="true"
           aria-label="Xác nhận xóa vĩnh viễn"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-900/40 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[var(--color-backdrop)] p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) {
               setConfirmDeleteTarget(null);
@@ -362,7 +362,7 @@ export function TrashPage() {
           role="dialog"
           aria-modal="true"
           aria-label="Xác nhận dọn sạch thùng rác"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-900/40 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[var(--color-backdrop)] p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) {
               setConfirmEmptyTrash(false);

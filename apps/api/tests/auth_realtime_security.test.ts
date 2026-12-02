@@ -671,7 +671,7 @@ describe('M1 Auth, Security Middleware, PG16 Migration 0002 & Realtime Hardening
     }
   });
 
-  it('[CRIT-02] enforces WS maxPayload (64 KiB), token-bucket flood close (1008), tokenVersion upgrade revocation, and private space join_page isolation', async () => {
+  it('[CRIT-02] enforces WS maxPayload (512 KiB), token-bucket flood close (1008), tokenVersion upgrade revocation, and private space join_page isolation', async () => {
     const loginAdmin = await fetch(`${baseUrl}/api/v1/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -688,12 +688,41 @@ describe('M1 Auth, Security Middleware, PG16 Migration 0002 & Realtime Hardening
     const memberJson = (await loginMember.json()) as { token: string };
     const memberToken = memberJson.token;
 
-    // 1. Oversized WS frame (> 64 KiB) closes with 1009 without crashing hub
+    // 1a. Valid mid-sized Yjs WS frame (128 KiB < 512 KiB) is accepted without 1009 close
+    const wsMid = await openWs(wsBaseUrl, { Authorization: `Bearer ${adminToken}` });
+    wsMid.send(
+      JSON.stringify({
+        type: 'yjs:update',
+        pageId: seed.pageId,
+        update: 'AAAA'.repeat(32 * 1024)
+      })
+    );
+    const midPong = waitForWsEvent(wsMid, (msg) => msg.type === 'pong');
+    wsMid.send(JSON.stringify({ type: 'ping' }));
+    const pongMsg = await midPong;
+    expect(pongMsg.type).toBe('pong');
+    expect(wsMid.readyState).toBe(WebSocket.OPEN);
+    wsMid.close();
+
+    // 1b. Oversized Yjs WS frame (> 512 KiB) closes with 1009 without crashing hub
     const wsOversized = await openWs(wsBaseUrl, { Authorization: `Bearer ${adminToken}` });
     const oversizedClose = waitForClose(wsOversized);
-    wsOversized.send(JSON.stringify({ type: 'ping', pad: 'x'.repeat(70 * 1024) }));
+    wsOversized.send(
+      JSON.stringify({
+        type: 'yjs:update',
+        pageId: seed.pageId,
+        update: 'AAAA'.repeat(130 * 1024)
+      })
+    );
     const closed1009 = await oversizedClose;
     expect(closed1009.code).toBe(1009);
+
+    // 1c. Oversized non-Yjs control frame (> 64 KiB) closes with 1009
+    const wsOversizedCtrl = await openWs(wsBaseUrl, { Authorization: `Bearer ${adminToken}` });
+    const oversizedCtrlClose = waitForClose(wsOversizedCtrl);
+    wsOversizedCtrl.send(JSON.stringify({ type: 'ping', pad: 'x'.repeat(70 * 1024) }));
+    const closedCtrl1009 = await oversizedCtrlClose;
+    expect(closedCtrl1009.code).toBe(1009);
 
     // 2. Per-socket token-bucket flood (> 20 burst frames) closes with 1008
     const wsFlood = await openWs(wsBaseUrl, { Authorization: `Bearer ${adminToken}` });

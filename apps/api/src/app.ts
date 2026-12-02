@@ -10,12 +10,15 @@ import { createAgentRouter } from './modules/agent/routes.js';
 import { createAuthRouter } from './modules/auth/routes.js';
 import { createCommentsRouter } from './modules/comments/routes.js';
 import { createDatabasesRouter } from './modules/databases/routes.js';
+import { createFavoritesRouter } from './modules/favorites/routes.js';
 import { createIntegrationsRouter } from './modules/integrations/routes.js';
 import { createMcpRouter } from './modules/mcp/routes.js';
+import { createNotificationsRouter } from './modules/notifications/routes.js';
 import { createPagesRouter } from './modules/pages/routes.js';
 import { createSearchRouter } from './modules/search/routes.js';
 import { createSpacesRouter } from './modules/spaces/routes.js';
 import { createTemplatesRouter } from './modules/templates/routes.js';
+import { createUploadsRouter, MAX_UPLOAD_FILE_BYTES } from './modules/uploads/routes.js';
 import { buildOpenApiSpec } from './openapi.js';
 import type { AppDeps, AppEnv } from './types.js';
 
@@ -24,6 +27,7 @@ export interface AppMountOptions {
 }
 
 const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
+const MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_FILE_BYTES + 64 * 1024; // 5 MiB + 64 KiB multipart framing headroom
 
 export function createApp(deps: AppDeps, options?: AppMountOptions): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
@@ -60,20 +64,39 @@ export function createApp(deps: AppDeps, options?: AppMountOptions): Hono<AppEnv
 
   app.use('*', requestContextMiddleware(deps.logger, { cookieSecure: deps.config.cookieSecure }));
 
-  // Request body size guard (2 MiB) returning RFC 7807 ProblemDetails with traceId
-  app.use(
-    '*',
-    bodyLimit({
-      maxSize: MAX_REQUEST_BODY_BYTES,
-      onError: (c) =>
-        problemResponse(c, {
-          status: 413,
-          title: 'Payload Too Large',
-          detail: 'Request body exceeds the 2 MiB maximum size limit.',
-          errorCode: 'PAYLOAD_TOO_LARGE'
-        })
-    })
-  );
+  const defaultBodyLimit = bodyLimit({
+    maxSize: MAX_REQUEST_BODY_BYTES,
+    onError: (c) => {
+      c.header('Connection', 'close');
+      return problemResponse(c, {
+        status: 413,
+        title: 'Payload Too Large',
+        detail: 'Request body exceeds the 2 MiB maximum size limit.',
+        errorCode: 'PAYLOAD_TOO_LARGE'
+      });
+    }
+  });
+
+  const uploadBodyLimit = bodyLimit({
+    maxSize: MAX_UPLOAD_REQUEST_BYTES,
+    onError: (c) => {
+      c.header('Connection', 'close');
+      return problemResponse(c, {
+        status: 413,
+        title: 'Payload Too Large',
+        detail: 'Upload exceeds the 5 MiB maximum file size limit.',
+        errorCode: 'PAYLOAD_TOO_LARGE'
+      });
+    }
+  });
+
+  // Request body size guard: 5 MiB (+64 KiB multipart framing) ONLY on POST /api/v1/uploads; 2 MiB everywhere else
+  app.use('*', (c, next) => {
+    if (c.req.method.toUpperCase() === 'POST' && c.req.path === '/api/v1/uploads') {
+      return uploadBodyLimit(c, next);
+    }
+    return defaultBodyLimit(c, next);
+  });
 
   // Defense-in-depth CSRF Origin/Referer guard on cookie-authenticated API mutations
   app.use('/api/v1/*', csrfOriginGuard(deps));
@@ -119,10 +142,13 @@ export function createApp(deps: AppDeps, options?: AppMountOptions): Hono<AppEnv
   app.route('/api/v1', createAuthRouter(deps));
   app.route('/api/v1', createSpacesRouter(deps));
   app.route('/api/v1', createPagesRouter(deps));
+  app.route('/api/v1', createFavoritesRouter(deps));
+  app.route('/api/v1', createUploadsRouter(deps));
   app.route('/api/v1', createDatabasesRouter(deps));
   app.route('/api/v1', createTemplatesRouter(deps));
   app.route('/api/v1', createSearchRouter(deps));
   app.route('/api/v1', createCommentsRouter(deps));
+  app.route('/api/v1', createNotificationsRouter(deps));
   app.route('/api/v1', createIntegrationsRouter(deps));
   app.route('/api/v1', agentRouter);
   app.route('/mcp', createMcpRouter(deps, agentRouter, { rateLimiter: agentRateLimiter, trustedMcpDispatches }));

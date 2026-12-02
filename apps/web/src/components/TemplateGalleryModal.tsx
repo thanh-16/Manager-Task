@@ -93,7 +93,7 @@ function renderInlinePreview(nodes?: TipTapNode[]): React.ReactNode {
     for (const mark of node.marks ?? []) {
       if (mark.type === 'code') {
         content = (
-          <code className="rounded bg-[#f1efe9] px-1 py-0.5 font-mono text-[12px] text-[#b83b2e]">
+          <code className="rounded bg-[var(--color-code-bg)] px-1 py-0.5 font-mono text-[12px] text-[var(--color-code-ink)]">
             {content}
           </code>
         );
@@ -194,7 +194,7 @@ function renderPreviewBlock(node: TipTapNode, key: number): React.ReactNode {
     const variant = typeof node.attrs?.calloutVariant === 'string' ? node.attrs.calloutVariant : '';
     const tint =
       variant === 'important'
-        ? 'border-[#6f42c1] bg-[#f6f3fc]'
+        ? 'border-[var(--color-purple)] bg-[var(--color-purple-soft)]'
         : variant === 'warning'
           ? 'border-warning bg-warning-soft'
           : variant === 'caution'
@@ -213,7 +213,7 @@ function renderPreviewBlock(node: TipTapNode, key: number): React.ReactNode {
     return (
       <pre
         key={key}
-        className="overflow-x-auto rounded-md bg-[#262522] p-2.5 font-mono text-[11px] leading-relaxed text-[#f7f7f5]"
+        className="overflow-x-auto rounded-md border border-line bg-[var(--color-pre-bg)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--color-pre-ink)]"
       >
         <code>{code}</code>
       </pre>
@@ -542,7 +542,7 @@ export function TemplateGalleryModal({
       role="dialog"
       aria-modal="true"
       aria-label="Kho mẫu (Template Gallery)"
-      className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#2f2d28]/35 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[var(--color-backdrop)] p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -1122,7 +1122,7 @@ export function SaveAsTemplateModal({
       role="dialog"
       aria-modal="true"
       aria-label="Lưu thành mẫu"
-      className="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto bg-[#2f2d28]/40 p-4"
+      className="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto bg-[var(--color-backdrop)] p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}

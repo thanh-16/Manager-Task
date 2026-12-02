@@ -349,8 +349,9 @@ describe('M6-T5 Frontend & Visual UX Regressions', () => {
     expect(pageTitleBox.rows).toBe(1);
     await waitFor(() => {
       expect(pageTitleBox.value).toBe('Edited Before Open Full');
-      expect(screen.getByText('Phiên bản v2')).toBeInTheDocument();
     });
+    fireEvent.click(screen.getByRole('button', { name: 'Tùy chọn trang' }));
+    expect(screen.getByText('Phiên bản v2')).toBeInTheDocument();
   });
 
   it('[Bug 2 & 4] BlockEditor executes /code + Enter synchronously without render lag and closes Slash Menu on external blur', async () => {
@@ -557,7 +558,7 @@ describe('M6-T5 Frontend & Visual UX Regressions', () => {
               type: 'table',
               filtersJson: [],
               sortsJson: [],
-              visiblePropertyKeys: ['status', 'priority'],
+              visiblePropertyKeys: [],
               position: 'a0'
             }
           ],
@@ -582,7 +583,9 @@ describe('M6-T5 Frontend & Visual UX Regressions', () => {
       { initialEntries: ['/databases/db-1'] }
     );
 
-    const cellInput = (await screen.findByLabelText('Story Points cho Task Alpha')) as HTMLInputElement;
+    const cellButton = await screen.findByLabelText('Story Points cho Task Alpha');
+    fireEvent.click(cellButton);
+    const cellInput = screen.getByLabelText('Story Points cho Task Alpha') as HTMLInputElement;
     act(() => {
       cellInput.focus();
     });
@@ -631,7 +634,7 @@ describe('M6-T5 Frontend & Visual UX Regressions', () => {
               type: 'table',
               filtersJson: [],
               sortsJson: [],
-              visiblePropertyKeys: ['status', 'priority'],
+              visiblePropertyKeys: [],
               position: 'a0'
             }
           ],
@@ -646,14 +649,13 @@ describe('M6-T5 Frontend & Visual UX Regressions', () => {
     });
     await screen.findByText('Task Beta');
 
-    // Modal accessibility label bindings
-    fireEvent.click(screen.getByRole('button', { name: 'Tạo Task mới' }));
-    const createDialog = screen.getByRole('dialog', { name: 'Tạo Task mới' });
-    expect(within(createDialog).getByLabelText('Tiêu đề Task')).toBeInTheDocument();
-    expect(within(createDialog).getByLabelText('Trạng thái')).toBeInTheDocument();
-    expect(within(createDialog).getByLabelText('Độ ưu tiên')).toBeInTheDocument();
-    expect(within(createDialog).getByLabelText('Người phụ trách')).toBeInTheDocument();
-    fireEvent.keyDown(window, { key: 'Escape' });
+    // Split "Tạo mới ▾" accessibility attributes & Escape close
+    const splitMenuBtn = screen.getByRole('button', { name: 'Tạo mới từ mẫu' });
+    expect(splitMenuBtn).toHaveAttribute('aria-haspopup', 'menu');
+    fireEvent.click(splitMenuBtn);
+    expect(screen.getByRole('menu', { name: 'Tạo mới từ mẫu' })).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('menu', { name: 'Tạo mới từ mẫu' })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Cài đặt' }));
     const settingsDialog = screen.getByRole('dialog', { name: 'Cài đặt bảng công việc' });
@@ -1049,9 +1051,13 @@ describe('M6-T5 Frontend & Visual UX Regressions', () => {
     });
 
     // Change status on it-2 -> must send rowVersion: 1 (NEVER 6!)
-    const statusSelect = screen.getByLabelText('Trạng thái') as HTMLSelectElement;
+    const statusTrigger = screen.getByLabelText('Trạng thái');
     await act(async () => {
-      fireEvent.change(statusSelect, { target: { value: 'done' } });
+      fireEvent.click(statusTrigger);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('option', { name: 'Done' }));
       await Promise.resolve();
     });
 
@@ -1219,7 +1225,7 @@ describe('M6-T5 Frontend & Visual UX Regressions', () => {
               type: 'table',
               filtersJson: [],
               sortsJson: [],
-              visiblePropertyKeys: ['status', 'priority'],
+              visiblePropertyKeys: [],
               position: 'a0'
             }
           ],
@@ -1243,9 +1249,11 @@ describe('M6-T5 Frontend & Visual UX Regressions', () => {
       { initialEntries: ['/databases/db-1'] }
     );
 
-    const cellInput = (await screen.findByLabelText('Story Points cho Task Alpha')) as HTMLInputElement;
-    expect(cellInput.value).toBe('13');
+    const cellBtn1 = await screen.findByLabelText('Story Points cho Task Alpha');
+    expect(cellBtn1).toHaveTextContent('13');
 
+    fireEvent.click(cellBtn1);
+    const cellInput = screen.getByLabelText('Story Points cho Task Alpha') as HTMLInputElement;
     act(() => {
       cellInput.focus();
     });
@@ -1253,9 +1261,9 @@ describe('M6-T5 Frontend & Visual UX Regressions', () => {
     fireEvent.blur(cellInput);
 
     // Must NOT snap back to '13' synchronously or while PATCH is pending
-    expect((screen.getByLabelText('Story Points cho Task Alpha') as HTMLInputElement).value).toBe('99');
+    expect(screen.getByLabelText('Story Points cho Task Alpha')).toHaveTextContent('99');
     await waitFor(() => expect(patchAttempt).toBe(1));
-    expect((screen.getByLabelText('Story Points cho Task Alpha') as HTMLInputElement).value).toBe('99');
+    expect(screen.getByLabelText('Story Points cho Task Alpha')).toHaveTextContent('99');
 
     // Settle PATCH #1 -> server updates to 99
     serverPoints = 99;
@@ -1264,18 +1272,20 @@ describe('M6-T5 Frontend & Visual UX Regressions', () => {
       await Promise.resolve();
     });
     await waitFor(() => {
-      expect((screen.getByLabelText('Story Points cho Task Alpha') as HTMLInputElement).value).toBe('99');
+      expect(screen.getByLabelText('Story Points cho Task Alpha')).toHaveTextContent('99');
     });
 
     // Edit to '77' and reject PATCH #2 -> reverts cleanly to '99' and shows error alert
+    const cellBtn2 = screen.getByLabelText('Story Points cho Task Alpha');
+    await waitFor(() => expect(cellBtn2).not.toBeDisabled());
+    fireEvent.click(cellBtn2);
     const cellInput2 = screen.getByLabelText('Story Points cho Task Alpha') as HTMLInputElement;
-    await waitFor(() => expect(cellInput2).not.toBeDisabled());
     act(() => {
       cellInput2.focus();
     });
     fireEvent.change(cellInput2, { target: { value: '77' } });
     fireEvent.blur(cellInput2);
-    expect((screen.getByLabelText('Story Points cho Task Alpha') as HTMLInputElement).value).toBe('77');
+    expect(screen.getByLabelText('Story Points cho Task Alpha')).toHaveTextContent('77');
     await waitFor(() => expect(patchAttempt).toBe(2));
 
     await act(async () => {
@@ -1283,7 +1293,7 @@ describe('M6-T5 Frontend & Visual UX Regressions', () => {
       await Promise.resolve();
     });
     await waitFor(() => {
-      expect((screen.getByLabelText('Story Points cho Task Alpha') as HTMLInputElement).value).toBe('99');
+      expect(screen.getByLabelText('Story Points cho Task Alpha')).toHaveTextContent('99');
     });
     expect(screen.getByRole('alert')).toBeInTheDocument();
   });
@@ -1623,6 +1633,7 @@ describe('M6-T5 Frontend & Visual UX Regressions', () => {
     expect(container.querySelector('.ProseMirror')).toBeInTheDocument();
 
     // Edit body via Heading 3 toolbar action and allow 600ms debounce to fail with HTTP 500
+    fireEvent.click(screen.getByRole('button', { name: 'Hiện thanh định dạng' }));
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Heading 3' }));
       await vi.advanceTimersByTimeAsync(620);
@@ -1795,6 +1806,7 @@ describe('M6-T5 Frontend & Visual UX Regressions', () => {
     fireEvent.change(screen.getByLabelText('Tiêu đề Task'), {
       target: { value: 'Unsaved Title Lost On Close' }
     });
+    fireEvent.click(screen.getByRole('button', { name: 'Hiện thanh định dạng' }));
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Heading 3' }));
       await vi.advanceTimersByTimeAsync(620);
@@ -1885,7 +1897,7 @@ describe('M6-T5 Frontend & Visual UX Regressions', () => {
               type: 'table',
               filtersJson: [],
               sortsJson: [],
-              visiblePropertyKeys: ['status', 'priority'],
+              visiblePropertyKeys: [],
               position: 'a0'
             }
           ],
@@ -1909,9 +1921,11 @@ describe('M6-T5 Frontend & Visual UX Regressions', () => {
       { initialEntries: ['/databases/db-1'] }
     );
 
-    const cellInput = (await screen.findByLabelText('Story Points cho Task Alpha')) as HTMLInputElement;
-    expect(cellInput.value).toBe('42');
+    const cellBtn = await screen.findByLabelText('Story Points cho Task Alpha');
+    expect(cellBtn).toHaveTextContent('42');
 
+    fireEvent.click(cellBtn);
+    const cellInput = screen.getByLabelText('Story Points cho Task Alpha') as HTMLInputElement;
     act(() => {
       cellInput.focus();
     });
@@ -1919,18 +1933,20 @@ describe('M6-T5 Frontend & Visual UX Regressions', () => {
     fireEvent.blur(cellInput);
 
     expect(patchCalls).toBe(0);
-    expect((screen.getByLabelText('Story Points cho Task Alpha') as HTMLInputElement).value).toBe('42');
+    expect(screen.getByLabelText('Story Points cho Task Alpha')).toHaveTextContent('42');
 
     // Also verify non-equivalent '99.0' commits 99 and normalizes to '99'
+    fireEvent.click(screen.getByLabelText('Story Points cho Task Alpha'));
+    const cellInput2 = screen.getByLabelText('Story Points cho Task Alpha') as HTMLInputElement;
     act(() => {
-      cellInput.focus();
+      cellInput2.focus();
     });
-    fireEvent.change(cellInput, { target: { value: '99.0' } });
-    fireEvent.blur(cellInput);
+    fireEvent.change(cellInput2, { target: { value: '99.0' } });
+    fireEvent.blur(cellInput2);
 
     await waitFor(() => expect(patchCalls).toBe(1));
     await waitFor(() => {
-      expect((screen.getByLabelText('Story Points cho Task Alpha') as HTMLInputElement).value).toBe('99');
+      expect(screen.getByLabelText('Story Points cho Task Alpha')).toHaveTextContent('99');
     });
   });
 
@@ -2026,6 +2042,7 @@ describe('M6-T5 Frontend & Visual UX Regressions', () => {
 
     // Edit both title and body before switching itemId without a React key
     fireEvent.change(titleBox1, { target: { value: 'Item One Edited' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Hiện thanh định dạng' }));
     fireEvent.click(screen.getByRole('button', { name: 'Heading 3' }));
 
     rerender(

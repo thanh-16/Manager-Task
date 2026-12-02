@@ -52,10 +52,12 @@ export function SpaceHomePage() {
   const targetSpaceId = spaceId || validActiveSpaceId;
 
   useEffect(() => {
-    if (spaceId && spaceId !== activeSpaceId) {
-      setActiveSpaceId(spaceId);
+    if (!spaceId || spaceId === activeSpaceId) return;
+    if (spacesQuery.isSuccess && !spaces.some((s) => s.id === spaceId)) {
+      return;
     }
-  }, [spaceId, activeSpaceId, setActiveSpaceId]);
+    setActiveSpaceId(spaceId);
+  }, [spaceId, activeSpaceId, spacesQuery.isSuccess, spaces, setActiveSpaceId]);
 
   const treeQuery = useQuery({
     queryKey: ['space-tree', targetSpaceId],

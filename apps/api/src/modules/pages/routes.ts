@@ -1,35 +1,59 @@
-import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import {
   CreatePageSchema,
+  CreatePageVersionSchema,
+  ListActivityQuerySchema,
+  ListPageVersionsQuerySchema,
   LockPageSchema,
   MovePageSchema,
   UpdatePageSchema,
+  canonicalJsonStringify,
   compareFractionalKeys,
   extractPlainTextFromTipTap,
+  extractUserMentionIdsFromTipTap,
   markdownToTipTapDoc,
   sanitizeTipTapDoc,
+  tipTapDocToMarkdown,
   type TipTapDoc
 } from '@teamdesk/shared';
 import {
+  activityLogs,
   comments,
   databaseItems,
   databaseProperties,
   databaseViews,
+  pageVersions,
   pages,
   spaceMembers,
   spaces,
-  taskDatabases
+  taskDatabases,
+  users
 } from '../../db/schema.js';
 import { AppError, assertUuid, parseJsonBody } from '../../lib/errors.js';
 import {
   generateBetweenPositionWithRebalance,
   generateTailPositionWithRebalance
 } from '../../lib/fractionalRebalance.js';
+import { stripPageYdoc } from '../../lib/pageSerializer.js';
 import { resolveSpaceBroadcastScope, type BroadcastScope } from '../../lib/realtimeBus.js';
 import { getAuth, requireAuth, requireRole } from '../../middleware/auth.js';
 import { extractClientId } from '../../middleware/errorHandler.js';
 import type { AppDeps, AppEnv } from '../../types.js';
+import {
+  broadcastNotifications,
+  filterSpaceAccessibleUserIds,
+  formatActivityLogDto,
+  formatPageVersionDetailDto,
+  formatPageVersionSummaryDto,
+  insertActivityLogs,
+  insertNotifications,
+  lockAccessiblePageWithLinkedTask,
+  lockNotificationsForCascadeDelete,
+  parseOptionalJsonBody,
+  parseQueryWithSchema,
+  truncateText
+} from '../collaboration/service.js';
 import { loadCustomValuesForItems } from '../databases/routes.js';
 import {
   RetrySpaceLockError,
@@ -41,6 +65,7 @@ import {
 
 const MAX_PAGE_NESTING_DEPTH = 32;
 const MAX_CYCLE_TRAVERSAL_DEPTH = 256;
+const AUTO_SNAPSHOT_THROTTLE_MS = 5 * 60 * 1000;
 
 function safeMarkdownToTipTapDoc(markdown: string): TipTapDoc {
   try {
@@ -180,11 +205,11 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
           : { type: 'doc', content: [{ type: 'paragraph' }] };
     const plainText = extractPlainTextFromTipTap(contentJson);
 
-    const page = await runDbTransactionWithSpaceRetry(deps.db, async (tx) => {
+    const createdOutcome = await runDbTransactionWithSpaceRetry(deps.db, async (tx) => {
       const treeLockKey = `page-tree:${auth.workspaceId}`;
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${treeLockKey}, 0))`);
 
-      await assertSpaceAccess(tx, {
+      const space = await assertSpaceAccess(tx, {
         workspaceId: auth.workspaceId,
         spaceId: body.spaceId,
         userId: auth.userId,
@@ -293,6 +318,11 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
           parentPageId,
           title: body.title,
           icon: body.icon ?? 'file-text',
+          ...(body.coverImage !== undefined ? { coverImage: body.coverImage } : {}),
+          ...(body.coverPosition !== undefined ? { coverPosition: body.coverPosition } : {}),
+          ...(body.fullWidth !== undefined ? { fullWidth: body.fullWidth } : {}),
+          ...(body.smallText !== undefined ? { smallText: body.smallText } : {}),
+          ...(body.fontFamily !== undefined ? { fontFamily: body.fontFamily } : {}),
           position,
           contentJson,
           plainText,
@@ -301,9 +331,50 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
         })
         .returning();
 
-      return inserted[0]!;
+      const createdPage = inserted[0]!;
+
+      await insertActivityLogs(tx, [
+        {
+          workspaceId: auth.workspaceId,
+          actorUserId: auth.userId,
+          entityType: 'page',
+          pageId: createdPage.id,
+          action: 'page_created',
+          summary: `${auth.displayName} đã tạo trang "${truncateText(createdPage.title, 100)}"`,
+          detailsJson: {
+            title: createdPage.title,
+            spaceId: createdPage.spaceId,
+            parentPageId: createdPage.parentPageId
+          }
+        }
+      ]);
+
+      const mentionedIds = extractUserMentionIdsFromTipTap(contentJson);
+      const accessibleMentionIds = await filterSpaceAccessibleUserIds(tx, {
+        workspaceId: auth.workspaceId,
+        spaceId: space.id,
+        isPrivate: space.isPrivate,
+        candidateUserIds: mentionedIds,
+        excludeUserId: auth.userId
+      });
+      const createdNotifications = await insertNotifications(
+        tx,
+        accessibleMentionIds.map((recipientUserId) => ({
+          workspaceId: auth.workspaceId,
+          recipientUserId,
+          actorUserId: auth.userId,
+          type: 'mention' as const,
+          title: `${auth.displayName} đã nhắc đến bạn trong trang "${truncateText(createdPage.title, 180)}"`,
+          body: truncateText(plainText || createdPage.title, 200),
+          pageId: createdPage.id,
+          dedupeKey: `mention:page:${createdPage.id}:v${createdPage.rowVersion}`
+        }))
+      );
+
+      return { page: createdPage, createdNotifications };
     });
 
+    const page = createdOutcome.page;
     const scope = await resolveSpaceBroadcastScope(deps.db, auth.workspaceId, page.spaceId);
     deps.realtime.broadcastWorkspace(
       auth.workspaceId,
@@ -314,8 +385,9 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
       },
       scope
     );
+    broadcastNotifications(deps.realtime, createdOutcome.createdNotifications);
 
-    return c.json({ page }, 201);
+    return c.json({ page: stripPageYdoc(page) }, 201);
   });
 
   // GET /api/v1/trash
@@ -602,15 +674,42 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
         .map((p) => p.id);
       const verifiedPageIdSet = new Set(verifiedPageIds);
 
+      const candidateDbSet = new Set(candidateDbIds);
+      const lockedPageById = new Map(lockedPages.map((p) => [p.id, p]));
+      const dbsWithLockedPage = new Set<string>();
+      for (const item of lockedItems) {
+        if (lockedPageById.get(item.pageId)?.isLocked) {
+          dbsWithLockedPage.add(item.databaseId);
+        }
+      }
+      const verifiedDbIds = lockedDbs
+        .filter((d) => candidateDbSet.has(d.id) && d.deletedAt !== null && !dbsWithLockedPage.has(d.id))
+        .map((d) => d.id);
+      const verifiedDbIdSet = new Set(verifiedDbIds);
+      const verifiedItemIds = lockedItems
+        .filter((i) => verifiedPageIdSet.has(i.pageId) || verifiedDbIdSet.has(i.databaseId))
+        .map((i) => i.id);
+
       // Level 11: Lock comments ORDER BY id ASC FOR UPDATE before cascading page delete
+      let lockedCommentIds: string[] = [];
       if (verifiedPageIds.length > 0) {
-        await tx
+        const lockedComments = await tx
           .select({ id: comments.id })
           .from(comments)
           .where(inArray(comments.pageId, verifiedPageIds))
           .orderBy(asc(comments.id))
           .for('update');
+        lockedCommentIds = lockedComments.map((c) => c.id);
       }
+
+      // Level 14: Pre-lock cascading notifications ORDER BY id ASC FOR UPDATE before ON DELETE CASCADE
+      await lockNotificationsForCascadeDelete(tx, {
+        workspaceId: auth.workspaceId,
+        pageIds: verifiedPageIds,
+        databaseIds: verifiedDbIds,
+        itemIds: verifiedItemIds,
+        commentIds: lockedCommentIds
+      });
 
       const affectedSpaces = new Set<string>(
         lockedPages.filter((p) => candidatePageSet.has(p.id) && p.deletedAt !== null && !p.isLocked).map((p) => p.spaceId)
@@ -627,18 +726,6 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
             )
           );
       }
-
-      const candidateDbSet = new Set(candidateDbIds);
-      const lockedPageById = new Map(lockedPages.map((p) => [p.id, p]));
-      const dbsWithLockedPage = new Set<string>();
-      for (const item of lockedItems) {
-        if (lockedPageById.get(item.pageId)?.isLocked) {
-          dbsWithLockedPage.add(item.databaseId);
-        }
-      }
-      const verifiedDbIds = lockedDbs
-        .filter((d) => candidateDbSet.has(d.id) && d.deletedAt !== null && !dbsWithLockedPage.has(d.id))
-        .map((d) => d.id);
 
       const deletedDbs =
         verifiedDbIds.length > 0
@@ -661,9 +748,14 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
       return {
         deletedCount: verifiedPageIds.length + deletedDbs.length,
         affectedSpaceIds: [...affectedSpaces],
-        deletedItems: linkedItems.filter((i) => verifiedPageIdSet.has(i.pageId))
+        deletedItems: linkedItems.filter((i) => verifiedPageIdSet.has(i.pageId)),
+        deletedPageIds: verifiedPageIds
       };
     });
+
+    if (result.deletedPageIds.length > 0) {
+      deps.realtime.evictYjsPages?.(result.deletedPageIds);
+    }
 
     const clientId = extractClientId(c);
     const scopeCache = new Map<string, BroadcastScope>();
@@ -798,7 +890,7 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
     }
 
     return c.json({
-      page,
+      page: stripPageYdoc(page),
       breadcrumbs,
       children,
       databaseItem,
@@ -925,6 +1017,11 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
           parentPageId: targetParentId,
           title: nextTitle,
           icon: source.icon,
+          coverImage: source.coverImage,
+          coverPosition: source.coverPosition,
+          fullWidth: source.fullWidth,
+          smallText: source.smallText,
+          fontFamily: source.fontFamily,
           position,
           contentJson: sanitized,
           plainText,
@@ -934,7 +1031,23 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
         })
         .returning();
 
-      return inserted[0]!;
+      const duplicatedPage = inserted[0]!;
+      await insertActivityLogs(tx, [
+        {
+          workspaceId: auth.workspaceId,
+          actorUserId: auth.userId,
+          entityType: 'page',
+          pageId: duplicatedPage.id,
+          action: 'page_created',
+          summary: `${auth.displayName} đã nhân bản trang "${truncateText(source.title, 80)}"`,
+          detailsJson: {
+            duplicatedFromPageId: source.id,
+            title: duplicatedPage.title
+          }
+        }
+      ]);
+
+      return duplicatedPage;
     });
 
     const scope = await resolveSpaceBroadcastScope(deps.db, auth.workspaceId, duplicated.spaceId);
@@ -948,10 +1061,10 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
       scope
     );
 
-    return c.json({ page: duplicated }, 201);
+    return c.json({ page: stripPageYdoc(duplicated) }, 201);
   });
 
-  // PATCH /api/v1/pages/:pageId (Atomic Optimistic Concurrency + Lock Check + Space Share Lock)
+  // PATCH /api/v1/pages/:pageId (Atomic Optimistic Concurrency + Lock Check + Yjs Snapshot Coexistence + Auto Snapshot + Mention Diff + Activity)
   router.patch('/pages/:pageId', requireAuth(deps), requireRole('admin', 'member'), async (c) => {
     const auth = getAuth(c);
     const pageId = assertUuid(c.req.param('pageId'), 'pageId');
@@ -960,64 +1073,31 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
 
     const sanitizedContent = body.contentJson !== undefined ? sanitizeTipTapDoc(body.contentJson) : undefined;
     const plainText = sanitizedContent !== undefined ? extractPlainTextFromTipTap(sanitizedContent) : undefined;
+    const isYjsSnapshot = body.yjsSnapshot === true;
+    const shouldResetYjs = !isYjsSnapshot && sanitizedContent !== undefined;
+    const now = new Date();
 
-    const page = await runDbTransactionWithSpaceRetry(deps.db, async (tx) => {
-      await assertPageAccess(tx, {
-        workspaceId: auth.workspaceId,
-        pageId,
-        userId: auth.userId,
-        role: auth.role,
-        forShareSpace: true
-      });
+    const resetGuard = shouldResetYjs ? deps.realtime.beginYjsReset?.(pageId) : undefined;
+    let outcome: {
+      page: typeof pages.$inferSelect;
+      skippedNoOp: boolean;
+      linkedTask: { itemId: string; databaseId: string } | null;
+      createdNotifications: Awaited<ReturnType<typeof insertNotifications>>;
+    };
 
-      const updateSet: Record<string, unknown> = {
-        rowVersion: sql`${pages.rowVersion} + 1`,
-        updatedById: auth.userId,
-        updatedAt: new Date()
-      };
-      if (body.title !== undefined) updateSet.title = body.title;
-      if (body.icon !== undefined) updateSet.icon = body.icon;
-      if (sanitizedContent !== undefined) {
-        updateSet.contentJson = sanitizedContent;
-        updateSet.plainText = plainText;
-      }
+    try {
+      outcome = await runDbTransactionWithSpaceRetry(deps.db, async (tx) => {
+        // Level 6 (spaces FOR SHARE) -> Level 7 (task_databases FOR SHARE) -> Level 9 (database_items FOR SHARE) -> Level 10 (pages FOR UPDATE)
+        const { page: beforePage, space, linkedTask } = await lockAccessiblePageWithLinkedTask(tx, {
+          workspaceId: auth.workspaceId,
+          pageId,
+          userId: auth.userId,
+          role: auth.role,
+          pageLockMode: 'update'
+        });
 
-      const updated = await tx
-        .update(pages)
-        .set(updateSet)
-        .where(
-          and(
-            eq(pages.id, pageId),
-            eq(pages.workspaceId, auth.workspaceId),
-            eq(pages.rowVersion, body.rowVersion),
-            eq(pages.isLocked, false),
-            isNull(pages.deletedAt)
-          )
-        )
-        .returning();
-
-      if (!updated[0]) {
-        const currentRows = await tx
-          .select({
-            id: pages.id,
-            isLocked: pages.isLocked,
-            rowVersion: pages.rowVersion,
-            deletedAt: pages.deletedAt
-          })
-          .from(pages)
-          .where(and(eq(pages.id, pageId), eq(pages.workspaceId, auth.workspaceId)))
-          .limit(1);
-
-        const current = currentRows[0];
-        if (!current || current.deletedAt) {
-          throw new AppError({
-            status: 404,
-            title: 'Page Not Found',
-            detail: 'Page does not exist or is in trash.',
-            errorCode: 'PAGE_NOT_FOUND'
-          });
-        }
-        if (current.isLocked) {
+        // Preserve exact error precedence: 404 -> 403 SPACE_FORBIDDEN -> 403 PAGE_LOCKED -> 409 VERSION_CONFLICT
+        if (beforePage.isLocked) {
           throw new AppError({
             status: 403,
             title: 'Page Locked',
@@ -1025,19 +1105,230 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
             errorCode: 'PAGE_LOCKED'
           });
         }
-        throw new AppError({
-          status: 409,
-          title: 'Version Conflict',
-          detail: `Page was modified concurrently (expected v${body.rowVersion}, current v${current.rowVersion}).`,
-          errorCode: 'VERSION_CONFLICT',
-          meta: { currentRowVersion: current.rowVersion }
+
+        if (isYjsSnapshot) {
+          const activeYjs =
+            deps.realtime.isActiveYjsEditor?.(pageId, auth.userId, auth.workspaceId, body.yjsEpoch!) ?? false;
+          if (!activeYjs) {
+            throw new AppError({
+              status: 409,
+              title: 'Version Conflict',
+              detail: 'Active synced Yjs session at current epoch is required for snapshot persistence.',
+              errorCode: 'VERSION_CONFLICT',
+              meta: { currentRowVersion: beforePage.rowVersion }
+            });
+          }
+
+          const contentChanged =
+            canonicalJsonStringify(sanitizedContent!, 128) !==
+            canonicalJsonStringify(sanitizeTipTapDoc(beforePage.contentJson), 128);
+          if (!contentChanged) {
+            return {
+              page: beforePage,
+              skippedNoOp: true,
+              linkedTask,
+              createdNotifications: []
+            };
+          }
+        } else if (beforePage.rowVersion !== body.rowVersion) {
+          throw new AppError({
+            status: 409,
+            title: 'Version Conflict',
+            detail: `Page was modified concurrently (expected v${body.rowVersion}, current v${beforePage.rowVersion}).`,
+            errorCode: 'VERSION_CONFLICT',
+            meta: { currentRowVersion: beforePage.rowVersion }
+          });
+        }
+
+        const updateSet: Record<string, unknown> = {
+          rowVersion: sql`${pages.rowVersion} + 1`,
+          updatedById: auth.userId,
+          updatedAt: now
+        };
+        if (body.title !== undefined) updateSet.title = body.title;
+        if (body.icon !== undefined) updateSet.icon = body.icon;
+        if (body.coverImage !== undefined) updateSet.coverImage = body.coverImage;
+        if (body.coverPosition !== undefined) updateSet.coverPosition = body.coverPosition;
+        if (body.fullWidth !== undefined) updateSet.fullWidth = body.fullWidth;
+        if (body.smallText !== undefined) updateSet.smallText = body.smallText;
+        if (body.fontFamily !== undefined) updateSet.fontFamily = body.fontFamily;
+        if (sanitizedContent !== undefined) {
+          updateSet.contentJson = sanitizedContent;
+          updateSet.plainText = plainText;
+          if (!isYjsSnapshot) {
+            updateSet.ydoc = null;
+          }
+        }
+
+        const whereConditions = [
+          eq(pages.id, pageId),
+          eq(pages.workspaceId, auth.workspaceId),
+          eq(pages.isLocked, false),
+          isNull(pages.deletedAt)
+        ];
+        if (!isYjsSnapshot) {
+          whereConditions.push(eq(pages.rowVersion, body.rowVersion));
+        }
+
+        const updated = await tx
+          .update(pages)
+          .set(updateSet)
+          .where(and(...whereConditions))
+          .returning();
+
+        const updatedPage = updated[0];
+        if (!updatedPage) {
+          throw new AppError({
+            status: 409,
+            title: 'Version Conflict',
+            detail: 'Page was modified concurrently. Please reload and try again.',
+            errorCode: 'VERSION_CONFLICT',
+            meta: { currentRowVersion: beforePage.rowVersion }
+          });
+        }
+
+        // Compute diffs for auto-snapshot & activity log (canonical key-order comparison immune to PG jsonb key sorting).
+        // sanitizeTipTapDoc max canonical JSON depth is 2 * 32 + 4 = 68; maxDepth=128 guarantees zero RangeError on valid or legacy DB docs.
+        const titleChanged = body.title !== undefined && body.title !== beforePage.title;
+        const contentChanged =
+          sanitizedContent !== undefined &&
+          canonicalJsonStringify(sanitizedContent, 128) !==
+            canonicalJsonStringify(sanitizeTipTapDoc(beforePage.contentJson), 128);
+
+        const changedFields: string[] = [];
+        const changes: Record<string, { from: unknown; to: unknown }> = {};
+        const recordScalarChange = (field: string, fromVal: unknown, toVal: unknown) => {
+          if (fromVal !== toVal) {
+            changedFields.push(field);
+            changes[field] = { from: fromVal, to: toVal };
+          }
+        };
+
+        if (body.title !== undefined) recordScalarChange('title', beforePage.title, updatedPage.title);
+        if (body.icon !== undefined) recordScalarChange('icon', beforePage.icon, updatedPage.icon);
+        if (body.coverImage !== undefined) recordScalarChange('coverImage', beforePage.coverImage, updatedPage.coverImage);
+        if (body.coverPosition !== undefined) {
+          recordScalarChange('coverPosition', beforePage.coverPosition, updatedPage.coverPosition);
+        }
+        if (body.fullWidth !== undefined) recordScalarChange('fullWidth', beforePage.fullWidth, updatedPage.fullWidth);
+        if (body.smallText !== undefined) recordScalarChange('smallText', beforePage.smallText, updatedPage.smallText);
+        if (body.fontFamily !== undefined) recordScalarChange('fontFamily', beforePage.fontFamily, updatedPage.fontFamily);
+        if (contentChanged) {
+          changedFields.push('content');
+        }
+
+        // Level 12: Throttled 'auto' snapshot under Level 10 pages FOR UPDATE lock
+        if (titleChanged || contentChanged) {
+          const latestRows = await tx
+            .select({
+              versionNumber: pageVersions.versionNumber,
+              createdAt: pageVersions.createdAt
+            })
+            .from(pageVersions)
+            .where(and(eq(pageVersions.pageId, pageId), eq(pageVersions.workspaceId, auth.workspaceId)))
+            .orderBy(desc(pageVersions.versionNumber))
+            .limit(1);
+
+          const latest = latestRows[0];
+          const shouldSnapshot = !latest || now.getTime() - latest.createdAt.getTime() >= AUTO_SNAPSHOT_THROTTLE_MS;
+          if (shouldSnapshot) {
+            await tx.insert(pageVersions).values({
+              workspaceId: auth.workspaceId,
+              pageId: updatedPage.id,
+              versionNumber: (latest?.versionNumber ?? 0) + 1,
+              title: updatedPage.title,
+              contentJson: updatedPage.contentJson,
+              contentMarkdown: tipTapDocToMarkdown(updatedPage.contentJson as TipTapDoc),
+              snapshotReason: 'auto',
+              createdById: auth.userId,
+              createdAt: now
+            });
+          }
+        }
+
+        // Level 13: Record page_updated activity only when at least one field changed (no raw contentJson dump)
+        if (changedFields.length > 0) {
+          await insertActivityLogs(tx, [
+            {
+              workspaceId: auth.workspaceId,
+              actorUserId: auth.userId,
+              entityType: 'page',
+              pageId: updatedPage.id,
+              databaseId: linkedTask?.databaseId ?? null,
+              itemId: linkedTask?.itemId ?? null,
+              action: 'page_updated',
+              summary: `${auth.displayName} đã cập nhật trang "${truncateText(updatedPage.title, 90)}"`,
+              detailsJson: {
+                fields: changedFields,
+                changes,
+                ...(contentChanged ? { contentChanged: true } : {})
+              },
+              createdAt: now
+            }
+          ]);
+        }
+
+        // Level 14: Diff TipTap user @mentions and notify newly added space-accessible members
+        let createdNotifications: Awaited<ReturnType<typeof insertNotifications>> = [];
+        if (sanitizedContent !== undefined) {
+          const beforeMentionIds = new Set(extractUserMentionIdsFromTipTap(beforePage.contentJson));
+          const afterMentionIds = extractUserMentionIdsFromTipTap(sanitizedContent);
+          const newlyAddedIds = afterMentionIds.filter((id) => !beforeMentionIds.has(id) && id !== auth.userId);
+          if (newlyAddedIds.length > 0) {
+            const accessibleIds = await filterSpaceAccessibleUserIds(tx, {
+              workspaceId: auth.workspaceId,
+              spaceId: space.id,
+              isPrivate: space.isPrivate,
+              candidateUserIds: newlyAddedIds,
+              excludeUserId: auth.userId
+            });
+            createdNotifications = await insertNotifications(
+              tx,
+              accessibleIds.map((recipientUserId) => ({
+                workspaceId: auth.workspaceId,
+                recipientUserId,
+                actorUserId: auth.userId,
+                type: 'mention' as const,
+                title: `${auth.displayName} đã nhắc đến bạn trong trang "${truncateText(updatedPage.title, 180)}"`,
+                body: truncateText(updatedPage.plainText || updatedPage.title, 200),
+                pageId: updatedPage.id,
+                databaseId: linkedTask?.databaseId ?? null,
+                itemId: linkedTask?.itemId ?? null,
+                dedupeKey: `mention:page:${updatedPage.id}:v${updatedPage.rowVersion}`,
+                createdAt: now
+              }))
+            );
+          }
+        }
+
+        return { page: updatedPage, skippedNoOp: false, linkedTask, createdNotifications };
+      });
+    } catch (err) {
+      resetGuard?.abort();
+      throw err;
+    }
+
+    const page = outcome.page;
+    if (outcome.skippedNoOp) {
+      resetGuard?.abort();
+      return c.json({ page: stripPageYdoc(page) });
+    }
+
+    let scope: Awaited<ReturnType<typeof resolveSpaceBroadcastScope>>;
+    try {
+      scope = await resolveSpaceBroadcastScope(deps.db, auth.workspaceId, page.spaceId);
+      if (resetGuard) {
+        await resetGuard.commit({
+          workspaceId: auth.workspaceId,
+          rowVersion: page.rowVersion,
+          reason: 'rest_update',
+          actorId: auth.userId,
+          scope
         });
       }
-
-      return updated[0];
-    });
-
-    const scope = await resolveSpaceBroadcastScope(deps.db, auth.workspaceId, page.spaceId);
+    } finally {
+      resetGuard?.abort();
+    }
     deps.realtime.broadcastPage(
       page.id,
       {
@@ -1062,20 +1353,14 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
         scope
       );
 
-      const linkedItem = await deps.db
-        .select({ id: databaseItems.id, databaseId: databaseItems.databaseId })
-        .from(databaseItems)
-        .where(and(eq(databaseItems.pageId, page.id), isNull(databaseItems.deletedAt)))
-        .limit(1);
-
-      if (linkedItem[0]) {
+      if (outcome.linkedTask) {
         deps.realtime.broadcastWorkspace(
           auth.workspaceId,
           {
             type: 'item:upserted',
             workspaceId: auth.workspaceId,
-            databaseId: linkedItem[0].databaseId,
-            itemId: linkedItem[0].id,
+            databaseId: outcome.linkedTask.databaseId,
+            itemId: outcome.linkedTask.itemId,
             actorId: auth.userId,
             source: 'user',
             clientId
@@ -1084,8 +1369,9 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
         );
       }
     }
+    broadcastNotifications(deps.realtime, outcome.createdNotifications);
 
-    return c.json({ page });
+    return c.json({ page: stripPageYdoc(page) });
   });
 
   // POST /api/v1/pages/:pageId/lock
@@ -1094,34 +1380,60 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
     const pageId = assertUuid(c.req.param('pageId'), 'pageId');
     const body = await parseJsonBody(c, LockPageSchema);
     const clientId = extractClientId(c);
+    const now = new Date();
 
-    await assertPageAccess(deps.db, {
-      workspaceId: auth.workspaceId,
-      pageId,
-      userId: auth.userId,
-      role: auth.role
+    const outcome = await runDbTransactionWithSpaceRetry(deps.db, async (tx) => {
+      // Level 6 (spaces FOR SHARE) -> Level 7 (task_databases FOR SHARE) -> Level 9 (database_items FOR SHARE) -> Level 10 (pages FOR UPDATE)
+      const { linkedTask } = await lockAccessiblePageWithLinkedTask(tx, {
+        workspaceId: auth.workspaceId,
+        pageId,
+        userId: auth.userId,
+        role: auth.role,
+        pageLockMode: 'update'
+      });
+
+      const updated = await tx
+        .update(pages)
+        .set({
+          isLocked: body.isLocked,
+          updatedById: auth.userId,
+          updatedAt: now
+        })
+        .where(and(eq(pages.id, pageId), eq(pages.workspaceId, auth.workspaceId), isNull(pages.deletedAt)))
+        .returning();
+
+      const updatedPage = updated[0];
+      if (!updatedPage) {
+        throw new AppError({
+          status: 404,
+          title: 'Page Not Found',
+          detail: 'Page does not exist or is in trash.',
+          errorCode: 'PAGE_NOT_FOUND'
+        });
+      }
+
+      await insertActivityLogs(tx, [
+        {
+          workspaceId: auth.workspaceId,
+          actorUserId: auth.userId,
+          entityType: 'page',
+          pageId,
+          databaseId: linkedTask?.databaseId ?? null,
+          itemId: linkedTask?.itemId ?? null,
+          action: body.isLocked ? 'page_locked' : 'page_unlocked',
+          summary: body.isLocked
+            ? `${auth.displayName} đã khóa trang "${truncateText(updatedPage.title, 90)}"`
+            : `${auth.displayName} đã mở khóa trang "${truncateText(updatedPage.title, 90)}"`,
+          detailsJson: { isLocked: body.isLocked },
+          createdAt: now
+        }
+      ]);
+
+      return { page: updatedPage, linkedTask };
     });
 
-    const updated = await deps.db
-      .update(pages)
-      .set({
-        isLocked: body.isLocked,
-        updatedById: auth.userId,
-        updatedAt: new Date()
-      })
-      .where(and(eq(pages.id, pageId), eq(pages.workspaceId, auth.workspaceId), isNull(pages.deletedAt)))
-      .returning();
-
-    if (!updated[0]) {
-      throw new AppError({
-        status: 404,
-        title: 'Page Not Found',
-        detail: 'Page does not exist or is in trash.',
-        errorCode: 'PAGE_NOT_FOUND'
-      });
-    }
-
-    const page = updated[0];
+    const page = outcome.page;
+    deps.realtime.notifyYjsPageLocked?.(pageId, body.isLocked);
     const scope = await resolveSpaceBroadcastScope(deps.db, auth.workspaceId, page.spaceId);
     deps.realtime.broadcastPage(
       pageId,
@@ -1146,20 +1458,14 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
       scope
     );
 
-    const linkedItem = await deps.db
-      .select({ id: databaseItems.id, databaseId: databaseItems.databaseId })
-      .from(databaseItems)
-      .where(and(eq(databaseItems.pageId, pageId), isNull(databaseItems.deletedAt)))
-      .limit(1);
-
-    if (linkedItem[0]) {
+    if (outcome.linkedTask) {
       deps.realtime.broadcastWorkspace(
         auth.workspaceId,
         {
           type: 'item:upserted',
           workspaceId: auth.workspaceId,
-          databaseId: linkedItem[0].databaseId,
-          itemId: linkedItem[0].id,
+          databaseId: outcome.linkedTask.databaseId,
+          itemId: outcome.linkedTask.itemId,
           actorId: auth.userId,
           source: 'user',
           clientId
@@ -1168,7 +1474,7 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
       );
     }
 
-    return c.json({ page });
+    return c.json({ page: stripPageYdoc(page) });
   });
 
   // POST /api/v1/pages/:pageId/move (Serialized Tree Transaction + Anti-Cycle + Fractional Indexing)
@@ -1696,7 +2002,7 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
       );
     }
 
-    return c.json({ page: movedPage.page });
+    return c.json({ page: stripPageYdoc(movedPage.page) });
   });
 
   // DELETE /api/v1/pages/:pageId (Atomic Recursive Subtree + Hosted DB Lock-Checked Soft Delete)
@@ -1870,6 +2176,7 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
               .select({
                 id: pages.id,
                 spaceId: pages.spaceId,
+                title: pages.title,
                 isLocked: pages.isLocked,
                 deletedAt: pages.deletedAt
               })
@@ -1975,6 +2282,25 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
             );
         }
       }
+
+      const directTargetItem = activeItems.find((i) => i.pageId === pageId) ?? null;
+      await insertActivityLogs(tx, [
+        {
+          workspaceId: auth.workspaceId,
+          actorUserId: auth.userId,
+          entityType: 'page',
+          pageId,
+          databaseId: directTargetItem?.databaseId ?? null,
+          itemId: directTargetItem?.id ?? null,
+          action: 'page_deleted',
+          summary: `${auth.displayName} đã chuyển trang "${truncateText(lockedTargetPage.title, 90)}" vào thùng rác`,
+          detailsJson: {
+            title: lockedTargetPage.title,
+            subtreeCount: subtreeIds.length
+          },
+          createdAt: now
+        }
+      ]);
 
       const hostedDbSpaceMap = new Map(hostedDbs.map((d) => [d.id, d.spaceId]));
       const deletedItemsMap = new Map<string, { id: string; databaseId: string; spaceId: string }>();
@@ -2301,7 +2627,25 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
             .returning({ id: databaseItems.id, databaseId: databaseItems.databaseId })
         : [];
 
-      return { page: restoredPages[0]!, restoredItem: restoredItems[0] ?? null };
+      const restoredPage = restoredPages[0]!;
+      const restoredItem = restoredItems[0] ?? null;
+
+      await insertActivityLogs(tx, [
+        {
+          workspaceId: auth.workspaceId,
+          actorUserId: auth.userId,
+          entityType: 'page',
+          pageId,
+          databaseId: restoredItem?.databaseId ?? null,
+          itemId: restoredItem?.id ?? null,
+          action: 'page_restored',
+          summary: `${auth.displayName} đã khôi phục trang "${truncateText(restoredPage.title, 90)}" từ thùng rác`,
+          detailsJson: { title: restoredPage.title },
+          createdAt: now
+        }
+      ]);
+
+      return { page: restoredPage, restoredItem };
     });
 
     const scope = await resolveSpaceBroadcastScope(deps.db, auth.workspaceId, outcome.page.spaceId);
@@ -2330,7 +2674,7 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
       );
     }
 
-    return c.json({ page: outcome.page });
+    return c.json({ page: stripPageYdoc(outcome.page) });
   });
 
   // DELETE /api/v1/pages/:pageId/permanent (Admin only)
@@ -2481,12 +2825,20 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
       }
 
       // Level 11: Lock comments ORDER BY id ASC FOR UPDATE before ON DELETE CASCADE
-      await tx
+      const lockedComments = await tx
         .select({ id: comments.id })
         .from(comments)
         .where(eq(comments.pageId, pageId))
         .orderBy(asc(comments.id))
         .for('update');
+
+      // Level 14: Pre-lock cascading notifications ORDER BY id ASC FOR UPDATE before ON DELETE CASCADE
+      await lockNotificationsForCascadeDelete(tx, {
+        workspaceId: auth.workspaceId,
+        pageIds: [pageId],
+        itemIds: lockedItems.map((i) => i.id),
+        commentIds: lockedComments.map((c) => c.id)
+      });
 
       const deleted = await tx
         .delete(pages)
@@ -2504,6 +2856,8 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
 
       return { spaceId: deleted[0].spaceId, linkedItem: lockedItems[0] ?? null };
     });
+
+    deps.realtime.evictYjsPages?.([pageId]);
 
     const clientId = extractClientId(c);
     const scope = await resolveSpaceBroadcastScope(deps.db, auth.workspaceId, outcome.spaceId);
@@ -2533,6 +2887,475 @@ export function createPagesRouter(deps: AppDeps): Hono<AppEnv> {
     }
 
     return c.json({ ok: true, id: pageId });
+  });
+
+  // GET /api/v1/pages/:pageId/activity?limit=50&offset=0
+  router.get('/pages/:pageId/activity', requireAuth(deps), async (c) => {
+    const auth = getAuth(c);
+    const pageId = assertUuid(c.req.param('pageId'), 'pageId');
+    const query = parseQueryWithSchema(c, ListActivityQuerySchema);
+
+    await assertPageAccess(deps.db, {
+      workspaceId: auth.workspaceId,
+      pageId,
+      userId: auth.userId,
+      role: auth.role
+    });
+
+    const linkedRows = await deps.db
+      .select({ id: databaseItems.id })
+      .from(databaseItems)
+      .where(and(eq(databaseItems.pageId, pageId), isNull(databaseItems.deletedAt)))
+      .limit(1);
+    const linkedItemId = linkedRows[0]?.id ?? null;
+
+    const entityCond = linkedItemId
+      ? or(eq(activityLogs.pageId, pageId), eq(activityLogs.itemId, linkedItemId))!
+      : eq(activityLogs.pageId, pageId);
+
+    const whereCond = and(eq(activityLogs.workspaceId, auth.workspaceId), entityCond)!;
+
+    const [countRows, rows] = await Promise.all([
+      deps.db.select({ total: count() }).from(activityLogs).where(whereCond),
+      deps.db
+        .select({
+          id: activityLogs.id,
+          workspaceId: activityLogs.workspaceId,
+          actorUserId: activityLogs.actorUserId,
+          actorDisplayName: users.displayName,
+          actorEmail: users.email,
+          entityType: activityLogs.entityType,
+          pageId: activityLogs.pageId,
+          databaseId: activityLogs.databaseId,
+          itemId: activityLogs.itemId,
+          action: activityLogs.action,
+          summary: activityLogs.summary,
+          detailsJson: activityLogs.detailsJson,
+          createdAt: activityLogs.createdAt
+        })
+        .from(activityLogs)
+        .leftJoin(users, eq(users.id, activityLogs.actorUserId))
+        .where(whereCond)
+        .orderBy(desc(activityLogs.createdAt), desc(activityLogs.id))
+        .limit(query.limit)
+        .offset(query.offset)
+    ]);
+
+    const total = Number(countRows[0]?.total ?? 0);
+
+    return c.json({
+      activities: rows.map(formatActivityLogDto),
+      total,
+      limit: query.limit,
+      offset: query.offset,
+      hasMore: query.offset + rows.length < total
+    });
+  });
+
+  // GET /api/v1/pages/:pageId/versions?limit=50&offset=0
+  router.get('/pages/:pageId/versions', requireAuth(deps), async (c) => {
+    const auth = getAuth(c);
+    const pageId = assertUuid(c.req.param('pageId'), 'pageId');
+    const query = parseQueryWithSchema(c, ListPageVersionsQuerySchema);
+
+    await assertPageAccess(deps.db, {
+      workspaceId: auth.workspaceId,
+      pageId,
+      userId: auth.userId,
+      role: auth.role
+    });
+
+    const whereCond = and(eq(pageVersions.pageId, pageId), eq(pageVersions.workspaceId, auth.workspaceId))!;
+
+    const [countRows, rows] = await Promise.all([
+      deps.db.select({ total: count() }).from(pageVersions).where(whereCond),
+      deps.db
+        .select({
+          id: pageVersions.id,
+          workspaceId: pageVersions.workspaceId,
+          pageId: pageVersions.pageId,
+          versionNumber: pageVersions.versionNumber,
+          title: pageVersions.title,
+          snapshotReason: pageVersions.snapshotReason,
+          createdById: pageVersions.createdById,
+          createdByDisplayName: users.displayName,
+          createdByEmail: users.email,
+          createdAt: pageVersions.createdAt
+        })
+        .from(pageVersions)
+        .leftJoin(users, eq(users.id, pageVersions.createdById))
+        .where(whereCond)
+        .orderBy(desc(pageVersions.versionNumber), desc(pageVersions.id))
+        .limit(query.limit)
+        .offset(query.offset)
+    ]);
+
+    const total = Number(countRows[0]?.total ?? 0);
+
+    return c.json({
+      versions: rows.map(formatPageVersionSummaryDto),
+      total,
+      limit: query.limit,
+      offset: query.offset,
+      hasMore: query.offset + rows.length < total
+    });
+  });
+
+  // GET /api/v1/pages/:pageId/versions/:versionId
+  router.get('/pages/:pageId/versions/:versionId', requireAuth(deps), async (c) => {
+    const auth = getAuth(c);
+    const pageId = assertUuid(c.req.param('pageId'), 'pageId');
+    const versionId = assertUuid(c.req.param('versionId'), 'versionId');
+
+    await assertPageAccess(deps.db, {
+      workspaceId: auth.workspaceId,
+      pageId,
+      userId: auth.userId,
+      role: auth.role
+    });
+
+    const rows = await deps.db
+      .select({
+        id: pageVersions.id,
+        workspaceId: pageVersions.workspaceId,
+        pageId: pageVersions.pageId,
+        versionNumber: pageVersions.versionNumber,
+        title: pageVersions.title,
+        contentJson: pageVersions.contentJson,
+        contentMarkdown: pageVersions.contentMarkdown,
+        snapshotReason: pageVersions.snapshotReason,
+        createdById: pageVersions.createdById,
+        createdByDisplayName: users.displayName,
+        createdByEmail: users.email,
+        createdAt: pageVersions.createdAt
+      })
+      .from(pageVersions)
+      .leftJoin(users, eq(users.id, pageVersions.createdById))
+      .where(
+        and(
+          eq(pageVersions.id, versionId),
+          eq(pageVersions.pageId, pageId),
+          eq(pageVersions.workspaceId, auth.workspaceId)
+        )
+      )
+      .limit(1);
+
+    const row = rows[0];
+    if (!row) {
+      throw new AppError({
+        status: 404,
+        title: 'Version Not Found',
+        detail: 'Page version snapshot was not found.',
+        errorCode: 'VERSION_NOT_FOUND'
+      });
+    }
+
+    return c.json({ version: formatPageVersionDetailDto(row) });
+  });
+
+  // POST /api/v1/pages/:pageId/versions
+  router.post('/pages/:pageId/versions', requireAuth(deps), requireRole('admin', 'member'), async (c) => {
+    const auth = getAuth(c);
+    const pageId = assertUuid(c.req.param('pageId'), 'pageId');
+    const body = await parseOptionalJsonBody(c, CreatePageVersionSchema, { snapshotReason: 'manual' });
+    const now = new Date();
+
+    const created = await runDbTransactionWithSpaceRetry(deps.db, async (tx) => {
+      // Level 6 (spaces FOR SHARE) -> Level 7 (task_databases FOR SHARE) -> Level 9 (database_items FOR SHARE) -> Level 10 (pages FOR UPDATE)
+      const { page, linkedTask } = await lockAccessiblePageWithLinkedTask(tx, {
+        workspaceId: auth.workspaceId,
+        pageId,
+        userId: auth.userId,
+        role: auth.role,
+        pageLockMode: 'update'
+      });
+
+      if (page.isLocked) {
+        throw new AppError({
+          status: 403,
+          title: 'Page Locked',
+          detail: 'This page is locked. Unlock it before creating a version snapshot.',
+          errorCode: 'PAGE_LOCKED'
+        });
+      }
+
+      const maxRes = await tx.execute(sql`
+        SELECT COALESCE(MAX(version_number), 0)::int AS max_ver
+        FROM page_versions
+        WHERE page_id = ${pageId}
+      `);
+      const nextVersionNumber = Number((maxRes.rows[0] as { max_ver?: number } | undefined)?.max_ver ?? 0) + 1;
+
+      const inserted = await tx
+        .insert(pageVersions)
+        .values({
+          workspaceId: auth.workspaceId,
+          pageId: page.id,
+          versionNumber: nextVersionNumber,
+          title: page.title,
+          contentJson: page.contentJson,
+          contentMarkdown: tipTapDocToMarkdown(page.contentJson as TipTapDoc),
+          snapshotReason: body.snapshotReason,
+          createdById: auth.userId,
+          createdAt: now
+        })
+        .returning();
+
+      const version = inserted[0]!;
+
+      await insertActivityLogs(tx, [
+        {
+          workspaceId: auth.workspaceId,
+          actorUserId: auth.userId,
+          entityType: 'page',
+          pageId: page.id,
+          databaseId: linkedTask?.databaseId ?? null,
+          itemId: linkedTask?.itemId ?? null,
+          action: 'page_version_created',
+          summary: `${auth.displayName} đã lưu phiên bản v${version.versionNumber} cho "${truncateText(page.title, 80)}"`,
+          detailsJson: {
+            versionId: version.id,
+            versionNumber: version.versionNumber,
+            snapshotReason: version.snapshotReason
+          },
+          createdAt: now
+        }
+      ]);
+
+      return version;
+    });
+
+    return c.json(
+      {
+        version: formatPageVersionDetailDto({
+          ...created,
+          createdByDisplayName: auth.displayName,
+          createdByEmail: auth.email
+        })
+      },
+      201
+    );
+  });
+
+  // POST /api/v1/pages/:pageId/versions/:versionId/restore
+  router.post('/pages/:pageId/versions/:versionId/restore', requireAuth(deps), requireRole('admin', 'member'), async (c) => {
+    const auth = getAuth(c);
+    const pageId = assertUuid(c.req.param('pageId'), 'pageId');
+    const versionId = assertUuid(c.req.param('versionId'), 'versionId');
+    const clientId = extractClientId(c);
+    const now = new Date();
+
+    const resetGuard = deps.realtime.beginYjsReset?.(pageId);
+    let outcome: {
+      page: typeof pages.$inferSelect;
+      preRestoreVersion: ReturnType<typeof formatPageVersionSummaryDto>;
+      restoredFromVersion: ReturnType<typeof formatPageVersionSummaryDto>;
+      titleChanged: boolean;
+      linkedTask: { itemId: string; databaseId: string } | null;
+    };
+    try {
+      outcome = await runDbTransactionWithSpaceRetry(deps.db, async (tx) => {
+        // Level 6 (spaces FOR SHARE) -> Level 7 (task_databases FOR SHARE) -> Level 9 (database_items FOR SHARE) -> Level 10 (pages FOR UPDATE)
+        const { page, linkedTask } = await lockAccessiblePageWithLinkedTask(tx, {
+          workspaceId: auth.workspaceId,
+          pageId,
+          userId: auth.userId,
+          role: auth.role,
+          pageLockMode: 'update'
+        });
+
+        if (page.isLocked) {
+          throw new AppError({
+            status: 403,
+            title: 'Page Locked',
+            detail: 'This page is locked for editing. Unlock it before restoring a version.',
+            errorCode: 'PAGE_LOCKED'
+          });
+        }
+
+        const targetRows = await tx
+          .select({
+            id: pageVersions.id,
+            workspaceId: pageVersions.workspaceId,
+            pageId: pageVersions.pageId,
+            versionNumber: pageVersions.versionNumber,
+            title: pageVersions.title,
+            contentJson: pageVersions.contentJson,
+            contentMarkdown: pageVersions.contentMarkdown,
+            snapshotReason: pageVersions.snapshotReason,
+            createdById: pageVersions.createdById,
+            createdByDisplayName: users.displayName,
+            createdByEmail: users.email,
+            createdAt: pageVersions.createdAt
+          })
+          .from(pageVersions)
+          .leftJoin(users, eq(users.id, pageVersions.createdById))
+          .where(
+            and(
+              eq(pageVersions.id, versionId),
+              eq(pageVersions.pageId, pageId),
+              eq(pageVersions.workspaceId, auth.workspaceId)
+            )
+          )
+          .limit(1);
+
+        const target = targetRows[0];
+        if (!target) {
+          throw new AppError({
+            status: 404,
+            title: 'Version Not Found',
+            detail: 'Target page version snapshot was not found.',
+            errorCode: 'VERSION_NOT_FOUND'
+          });
+        }
+
+        // Level 12: Atomically insert 'pre_restore' snapshot of current state BEFORE overwriting
+        const maxRes = await tx.execute(sql`
+          SELECT COALESCE(MAX(version_number), 0)::int AS max_ver
+          FROM page_versions
+          WHERE page_id = ${pageId}
+        `);
+        const preRestoreVersionNumber = Number((maxRes.rows[0] as { max_ver?: number } | undefined)?.max_ver ?? 0) + 1;
+
+        const preRestoreInserted = await tx
+          .insert(pageVersions)
+          .values({
+            workspaceId: auth.workspaceId,
+            pageId: page.id,
+            versionNumber: preRestoreVersionNumber,
+            title: page.title,
+            contentJson: page.contentJson,
+            contentMarkdown: tipTapDocToMarkdown(page.contentJson as TipTapDoc),
+            snapshotReason: 'pre_restore',
+            createdById: auth.userId,
+            createdAt: now
+          })
+          .returning();
+        const preRestoreRow = preRestoreInserted[0]!;
+
+        const sanitizedContent = sanitizeTipTapDoc(target.contentJson);
+        const plainText = extractPlainTextFromTipTap(sanitizedContent);
+
+        const updatedPages = await tx
+          .update(pages)
+          .set({
+            title: target.title,
+            contentJson: sanitizedContent,
+            plainText,
+            ydoc: null,
+            rowVersion: sql`${pages.rowVersion} + 1`,
+            updatedById: auth.userId,
+            updatedAt: now
+          })
+          .where(
+            and(
+              eq(pages.id, pageId),
+              eq(pages.workspaceId, auth.workspaceId),
+              eq(pages.isLocked, false),
+              isNull(pages.deletedAt)
+            )
+          )
+          .returning();
+
+        const updatedPage = updatedPages[0]!;
+
+        await insertActivityLogs(tx, [
+          {
+            workspaceId: auth.workspaceId,
+            actorUserId: auth.userId,
+            entityType: 'page',
+            pageId: page.id,
+            databaseId: linkedTask?.databaseId ?? null,
+            itemId: linkedTask?.itemId ?? null,
+            action: 'page_version_restored',
+            summary: `${auth.displayName} đã khôi phục trang về phiên bản v${target.versionNumber}`,
+            detailsJson: {
+              restoredFromVersionId: target.id,
+              restoredFromVersionNumber: target.versionNumber,
+              preRestoreVersionId: preRestoreRow.id,
+              preRestoreVersionNumber: preRestoreRow.versionNumber,
+              titleFrom: page.title,
+              titleTo: updatedPage.title
+            },
+            createdAt: now
+          }
+        ]);
+
+        return {
+          page: updatedPage,
+          preRestoreVersion: formatPageVersionSummaryDto({
+            ...preRestoreRow,
+            createdByDisplayName: auth.displayName,
+            createdByEmail: auth.email
+          }),
+          restoredFromVersion: formatPageVersionSummaryDto(target),
+          titleChanged: page.title !== updatedPage.title,
+          linkedTask
+        };
+      });
+    } catch (err) {
+      resetGuard?.abort();
+      throw err;
+    }
+
+    let scope: Awaited<ReturnType<typeof resolveSpaceBroadcastScope>>;
+    try {
+      scope = await resolveSpaceBroadcastScope(deps.db, auth.workspaceId, outcome.page.spaceId);
+      await resetGuard?.commit({
+        workspaceId: auth.workspaceId,
+        rowVersion: outcome.page.rowVersion,
+        reason: 'version_restore',
+        actorId: auth.userId,
+        scope
+      });
+    } finally {
+      resetGuard?.abort();
+    }
+    deps.realtime.broadcastPage(
+      outcome.page.id,
+      {
+        type: 'page:updated',
+        workspaceId: auth.workspaceId,
+        pageId: outcome.page.id,
+        rowVersion: outcome.page.rowVersion,
+        actorId: auth.userId,
+        source: 'user',
+        clientId
+      },
+      scope
+    );
+    if (outcome.titleChanged) {
+      deps.realtime.broadcastWorkspace(
+        auth.workspaceId,
+        {
+          type: 'tree:changed',
+          workspaceId: auth.workspaceId,
+          spaceId: outcome.page.spaceId
+        },
+        scope
+      );
+    }
+    if (outcome.linkedTask) {
+      deps.realtime.broadcastWorkspace(
+        auth.workspaceId,
+        {
+          type: 'item:upserted',
+          workspaceId: auth.workspaceId,
+          databaseId: outcome.linkedTask.databaseId,
+          itemId: outcome.linkedTask.itemId,
+          actorId: auth.userId,
+          source: 'user',
+          clientId
+        },
+        scope
+      );
+    }
+
+    return c.json({
+      page: stripPageYdoc(outcome.page),
+      preRestoreVersion: outcome.preRestoreVersion,
+      restoredFromVersion: outcome.restoredFromVersion
+    });
   });
 
   return router;

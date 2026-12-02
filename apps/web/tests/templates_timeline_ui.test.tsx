@@ -3,7 +3,13 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BUILTIN_TEMPLATES, normalizeDateOnlyToIso, type WorkspaceTemplateDto } from '@teamdesk/shared';
+import {
+  BUILTIN_TEMPLATES,
+  addDaysDateOnly,
+  getTodayDateOnlyUtc7,
+  normalizeDateOnlyToIso,
+  type WorkspaceTemplateDto
+} from '@teamdesk/shared';
 import { SidePeekDrawer } from '../src/components/SidePeekDrawer';
 import { TemplateGalleryModal } from '../src/components/TemplateGalleryModal';
 import { TimelineView } from '../src/components/TimelineView';
@@ -89,12 +95,7 @@ function renderWithProviders(
 }
 
 function localOffsetIso(dayOffset: number): string {
-  const now = new Date();
-  const dt = new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset);
-  const y = dt.getFullYear();
-  const m = String(dt.getMonth() + 1).padStart(2, '0');
-  const d = String(dt.getDate()).padStart(2, '0');
-  return normalizeDateOnlyToIso(`${y}-${m}-${d}`)!;
+  return normalizeDateOnlyToIso(addDaysDateOnly(getTodayDateOnlyUtc7(), dayOffset))!;
 }
 
 function makeItem(overrides: Partial<DatabaseItemSummaryDto>): DatabaseItemSummaryDto {
@@ -630,7 +631,10 @@ describe('3. DatabasePage + Timeline Integration & SidePeekDrawer startDate Vali
       />
     );
 
-    const startInput = (await screen.findByLabelText('Ngày bắt đầu')) as HTMLInputElement;
+    const startTrigger = await screen.findByLabelText('Ngày bắt đầu');
+    expect(startTrigger).toHaveAttribute('data-value', '2026-11-10');
+    fireEvent.click(startTrigger);
+    const startInput = screen.getByLabelText('Chọn ngày') as HTMLInputElement;
     expect(startInput.value).toBe('2026-11-10');
 
     // Invalid startDate > dueDate shows Vietnamese inline error and blocks PATCH

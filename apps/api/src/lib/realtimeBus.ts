@@ -1,5 +1,5 @@
 import { and, eq } from 'drizzle-orm';
-import type { RealtimeEvent } from '@teamdesk/shared';
+import type { RealtimeEvent, YjsResetReason } from '@teamdesk/shared';
 import type { Database } from '../db/client.js';
 import { spaceMembers, spaces, users, workspaceMembers } from '../db/schema.js';
 
@@ -7,6 +7,19 @@ export interface BroadcastScope {
   spaceId?: string;
   isPrivate?: boolean;
   allowedUserIds?: string[];
+}
+
+export interface YjsResetCommitOptions {
+  workspaceId: string;
+  rowVersion: number;
+  reason: YjsResetReason;
+  actorId?: string | null;
+  scope?: BroadcastScope;
+}
+
+export interface YjsResetGuard {
+  commit: (opts: YjsResetCommitOptions) => Promise<void>;
+  abort: () => void;
 }
 
 export interface RealtimePublisher {
@@ -19,14 +32,29 @@ export interface RealtimePublisher {
     options?: { disconnect?: boolean; disconnectWorkspaceOnly?: boolean }
   ) => Promise<void>;
   revokeUserTokenVersion?: (userId: string, minTokenVersion: number, reason?: string) => void;
+  beginYjsReset?: (pageId: string) => YjsResetGuard;
+  resetYjsRoom?: (pageId: string, opts: YjsResetCommitOptions) => Promise<void>;
+  isActiveYjsEditor?: (pageId: string, userId: string, workspaceId: string, epoch: number) => boolean;
+  notifyYjsPageLocked?: (pageId: string, isLocked: boolean) => void;
+  evictYjsPages?: (pageIds: string[]) => void;
 }
+
+const noopResetGuard: YjsResetGuard = {
+  commit: async () => undefined,
+  abort: () => undefined
+};
 
 export const noopRealtimePublisher: RealtimePublisher = {
   broadcastWorkspace: () => undefined,
   broadcastPage: () => undefined,
   evictSpaceUnauthorized: () => undefined,
   syncUserAccess: async () => undefined,
-  revokeUserTokenVersion: () => undefined
+  revokeUserTokenVersion: () => undefined,
+  beginYjsReset: () => noopResetGuard,
+  resetYjsRoom: async () => undefined,
+  isActiveYjsEditor: () => false,
+  notifyYjsPageLocked: () => undefined,
+  evictYjsPages: () => undefined
 };
 
 type DbSelectLike = Pick<Database, 'select'>;

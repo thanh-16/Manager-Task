@@ -1,4 +1,4 @@
-import { and, asc, count, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, count, eq, inArray, isNull, notInArray, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { CreateCommentSchema, ResolveCommentSchema, UpdateCommentSchema } from '@teamdesk/shared';
 import { comments, databaseItems, pages, spaceMembers, spaces, users } from '../../db/schema.js';
@@ -7,12 +7,22 @@ import { resolveSpaceBroadcastScope, type BroadcastScope } from '../../lib/realt
 import { getAuth, requireAuth, requireRole } from '../../middleware/auth.js';
 import { extractClientId } from '../../middleware/errorHandler.js';
 import type { AppDeps, AppEnv, AuthContext } from '../../types.js';
-import { assertPageAccess, canAccessSpace, runDbTransactionWithSpaceRetry } from '../spaces/routes.js';
+import {
+  broadcastNotifications,
+  detectMentionedUserIdsInText,
+  insertActivityLogs,
+  insertNotifications,
+  loadSpaceAccessibleMembers,
+  lockAccessiblePageWithLinkedTask,
+  lockNotificationsForCascadeDelete,
+  truncateText,
+  type LockedLinkedTask,
+  type NotificationInsertInput
+} from '../collaboration/service.js';
+import { RetrySpaceLockError, canAccessSpace, runDbTransactionWithSpaceRetry } from '../spaces/routes.js';
 
-interface LinkedTaskMeta {
-  itemId: string;
-  databaseId: string;
-}
+type LinkedTaskMeta = LockedLinkedTask;
+const MAX_COMMENT_THREAD_CTE_DEPTH = 128;
 
 export function createCommentsRouter(deps: AppDeps): Hono<AppEnv> {
   const router = new Hono<AppEnv>();
@@ -181,6 +191,10 @@ export function createCommentsRouter(deps: AppDeps): Hono<AppEnv> {
           parentCommentId: comments.parentCommentId,
           body: comments.body,
           isResolved: comments.isResolved,
+          anchorId: comments.anchorId,
+          anchorText: comments.anchorText,
+          anchorFrom: comments.anchorFrom,
+          anchorTo: comments.anchorTo,
           createdAt: comments.createdAt,
           updatedAt: comments.updatedAt,
           authorId: users.id,
@@ -204,6 +218,10 @@ export function createCommentsRouter(deps: AppDeps): Hono<AppEnv> {
         parentCommentId: r.parentCommentId,
         body: r.body,
         isResolved: r.isResolved,
+        anchorId: r.anchorId,
+        anchorText: r.anchorText,
+        anchorFrom: r.anchorFrom,
+        anchorTo: r.anchorTo,
         createdAt: r.createdAt,
         updatedAt: r.updatedAt,
         author: {
@@ -227,34 +245,23 @@ export function createCommentsRouter(deps: AppDeps): Hono<AppEnv> {
     const clientId = extractClientId(c);
 
     const outcome = await runDbTransactionWithSpaceRetry(deps.db, async (tx) => {
-      const { page } = await assertPageAccess(tx, {
+      // Level 6 (spaces FOR SHARE) -> Level 7 (task_databases FOR SHARE) -> Level 9 (database_items FOR SHARE) -> Level 10 (pages FOR SHARE)
+      const { page, space, linkedTask } = await lockAccessiblePageWithLinkedTask(tx, {
         workspaceId: auth.workspaceId,
         pageId,
         userId: auth.userId,
         role: auth.role,
-        forShareSpace: true
+        pageLockMode: 'share',
+        forbiddenDetail: 'You do not have access to comments in this private space.'
       });
-
-      const lockedPageRows = await tx
-        .select({ id: pages.id })
-        .from(pages)
-        .where(and(eq(pages.id, pageId), eq(pages.workspaceId, auth.workspaceId), isNull(pages.deletedAt)))
-        .orderBy(asc(pages.id))
-        .for('share')
-        .limit(1);
-
-      if (!lockedPageRows[0]) {
-        throw new AppError({
-          status: 404,
-          title: 'Page Not Found',
-          detail: 'Page not found.',
-          errorCode: 'PAGE_NOT_FOUND'
-        });
-      }
 
       if (body.parentCommentId) {
         const parent = await tx
-          .select({ id: comments.id })
+          .select({
+            id: comments.id,
+            authorId: comments.authorId,
+            parentCommentId: comments.parentCommentId
+          })
           .from(comments)
           .where(and(eq(comments.id, body.parentCommentId), eq(comments.pageId, pageId)))
           .for('share')
@@ -277,7 +284,11 @@ export function createCommentsRouter(deps: AppDeps): Hono<AppEnv> {
             pageId,
             parentCommentId: body.parentCommentId ?? null,
             authorId: auth.userId,
-            body: body.body
+            body: body.body,
+            anchorId: body.anchorId ?? null,
+            anchorText: body.anchorText ?? null,
+            anchorFrom: body.anchorFrom ?? null,
+            anchorTo: body.anchorTo ?? null
           })
           .returning();
       } catch (err) {
@@ -295,18 +306,127 @@ export function createCommentsRouter(deps: AppDeps): Hono<AppEnv> {
         throw err;
       }
 
-      const linkedRows = await tx
-        .select({ itemId: databaseItems.id, databaseId: databaseItems.databaseId })
-        .from(databaseItems)
-        .where(and(eq(databaseItems.pageId, pageId), isNull(databaseItems.deletedAt)))
-        .limit(1);
+      const createdComment = inserted[0]!;
 
-      const linkedTask: LinkedTaskMeta | null = linkedRows[0] ?? null;
-      return { comment: inserted[0]!, spaceId: page.spaceId, linkedTask };
+      // Level 13: Record comment activity log
+      const bodyPreview = truncateText(body.body, 160);
+      await insertActivityLogs(tx, [
+        {
+          workspaceId: auth.workspaceId,
+          actorUserId: auth.userId,
+          entityType: 'comment',
+          pageId,
+          databaseId: linkedTask?.databaseId ?? null,
+          itemId: linkedTask?.itemId ?? null,
+          action: 'comment_created',
+          summary: body.parentCommentId
+            ? `${auth.displayName} đã trả lời bình luận trên "${truncateText(page.title, 80)}"`
+            : `${auth.displayName} đã bình luận trên "${truncateText(page.title, 80)}"`,
+          detailsJson: {
+            commentId: createdComment.id,
+            parentCommentId: createdComment.parentCommentId,
+            anchorId: createdComment.anchorId,
+            bodyPreview
+          }
+        }
+      ]);
+
+      // Level 14: Detect @mentions & thread reply participants strictly among active space-accessible members.
+      // Load ALL space-accessible members including auth.userId so longest-prefix matching suppresses self-mentions
+      // with overlapping prefixes (e.g., author "An Nguyen" writing "@An Nguyen" does not falsely notify "An").
+      const accessibleMembers = await loadSpaceAccessibleMembers(tx, {
+        workspaceId: auth.workspaceId,
+        spaceId: page.spaceId,
+        isPrivate: space.isPrivate
+      });
+      const replyAccessibleUserIdSet = new Set(
+        accessibleMembers.map((m) => m.userId).filter((uid) => uid !== auth.userId)
+      );
+
+      const mentionedUserIds = detectMentionedUserIdsInText(body.body, accessibleMembers, {
+        excludeUserId: auth.userId
+      });
+      const mentionedSet = new Set(mentionedUserIds);
+
+      const notificationsToInsert: NotificationInsertInput[] = [];
+      for (const recipientUserId of mentionedUserIds) {
+        notificationsToInsert.push({
+          workspaceId: auth.workspaceId,
+          recipientUserId,
+          actorUserId: auth.userId,
+          type: 'mention',
+          title: `${auth.displayName} đã nhắc đến bạn trong "${truncateText(page.title, 180)}"`,
+          body: bodyPreview,
+          pageId,
+          databaseId: linkedTask?.databaseId ?? null,
+          itemId: linkedTask?.itemId ?? null,
+          commentId: createdComment.id,
+          dedupeKey: `mention:comment:${createdComment.id}`
+        });
+      }
+
+      if (body.parentCommentId && replyAccessibleUserIdSet.size > 0) {
+        const participantRes = await tx.execute(sql`
+          WITH RECURSIVE ancestors AS (
+            SELECT id, parent_comment_id, author_id, ARRAY[id] AS path
+            FROM comments
+            WHERE id = ${body.parentCommentId} AND page_id = ${pageId}
+            UNION ALL
+            SELECT c.id, c.parent_comment_id, c.author_id, a.path || c.id
+            FROM comments c
+            INNER JOIN ancestors a ON c.id = a.parent_comment_id
+            WHERE c.page_id = ${pageId}
+              AND NOT (c.id = ANY(a.path))
+              AND array_length(a.path, 1) < ${MAX_COMMENT_THREAD_CTE_DEPTH}
+          ),
+          root_node AS (
+            SELECT id FROM ancestors WHERE parent_comment_id IS NULL LIMIT 1
+          ),
+          thread AS (
+            SELECT id, author_id, ARRAY[id] AS path
+            FROM comments
+            WHERE id = COALESCE((SELECT id FROM root_node), ${body.parentCommentId}) AND page_id = ${pageId}
+            UNION ALL
+            SELECT c.id, c.author_id, t.path || c.id
+            FROM comments c
+            INNER JOIN thread t ON c.parent_comment_id = t.id
+            WHERE c.page_id = ${pageId}
+              AND c.id <> ${createdComment.id}
+              AND NOT (c.id = ANY(t.path))
+              AND array_length(t.path, 1) < ${MAX_COMMENT_THREAD_CTE_DEPTH}
+          )
+          SELECT DISTINCT author_id FROM thread LIMIT 500
+        `);
+
+        const replyRecipients = (participantRes.rows as Array<{ author_id: string }>)
+          .map((r) => r.author_id)
+          .filter((uid) => replyAccessibleUserIdSet.has(uid) && !mentionedSet.has(uid));
+
+        for (const recipientUserId of replyRecipients) {
+          notificationsToInsert.push({
+            workspaceId: auth.workspaceId,
+            recipientUserId,
+            actorUserId: auth.userId,
+            type: 'comment_reply',
+            title: `${auth.displayName} đã trả lời bình luận trên "${truncateText(page.title, 180)}"`,
+            body: bodyPreview,
+            pageId,
+            databaseId: linkedTask?.databaseId ?? null,
+            itemId: linkedTask?.itemId ?? null,
+            commentId: createdComment.id,
+            dedupeKey: `comment_reply:${createdComment.id}`
+          });
+        }
+      }
+
+      const createdNotifications = await insertNotifications(tx, notificationsToInsert);
+
+      return { comment: createdComment, spaceId: page.spaceId, linkedTask, createdNotifications };
     });
 
     const scope = await resolveSpaceBroadcastScope(deps.db, auth.workspaceId, outcome.spaceId);
     emitCommentEvent('comment:created', auth, pageId, outcome.comment.id, outcome.linkedTask, scope, clientId);
+    broadcastNotifications(deps.realtime, outcome.createdNotifications);
 
     return c.json(
       {
@@ -366,34 +486,151 @@ export function createCommentsRouter(deps: AppDeps): Hono<AppEnv> {
     });
   });
 
-  // DELETE /api/v1/comments/:commentId (Author or Admin hard delete with cascade on replies)
+  // DELETE /api/v1/comments/:commentId (Author or Admin hard delete with DAG-locked cascade on replies & notifications)
   router.delete('/comments/:commentId', requireAuth(deps), requireRole('admin', 'member'), async (c) => {
     const auth = getAuth(c);
     const commentId = assertUuid(c.req.param('commentId'), 'commentId');
     const clientId = extractClientId(c);
 
-    const existing = await loadAccessibleComment(auth, commentId);
-    if (existing.authorId !== auth.userId && auth.role !== 'admin') {
-      throw new AppError({
-        status: 403,
-        title: 'Forbidden',
-        detail: 'Only the comment author or a workspace admin can delete this comment.',
-        errorCode: 'FORBIDDEN'
-      });
-    }
+    const outcome = await runDbTransactionWithSpaceRetry(deps.db, async (tx) => {
+      const peekRows = await tx
+        .select({
+          id: comments.id,
+          pageId: comments.pageId,
+          authorId: comments.authorId
+        })
+        .from(comments)
+        .where(eq(comments.id, commentId))
+        .limit(1);
 
-    const deleted = await deps.db.delete(comments).where(eq(comments.id, commentId)).returning({ id: comments.id });
-    if (!deleted[0]) {
-      throw new AppError({
-        status: 404,
-        title: 'Comment Not Found',
-        detail: 'Comment not found.',
-        errorCode: 'COMMENT_NOT_FOUND'
-      });
-    }
+      const peek = peekRows[0];
+      if (!peek) {
+        throw new AppError({
+          status: 404,
+          title: 'Comment Not Found',
+          detail: 'Comment not found.',
+          errorCode: 'COMMENT_NOT_FOUND'
+        });
+      }
 
-    const scope = await resolveSpaceBroadcastScope(deps.db, auth.workspaceId, existing.spaceId);
-    emitCommentEvent('comment:updated', auth, existing.pageId, commentId, existing.linkedTask, scope, clientId);
+      // Level 6 (spaces FOR SHARE) -> Level 7/9 (linked task FOR SHARE) -> Level 10 (pages FOR SHARE)
+      const { space, linkedTask } = await lockAccessiblePageWithLinkedTask(tx, {
+        workspaceId: auth.workspaceId,
+        pageId: peek.pageId,
+        userId: auth.userId,
+        role: auth.role,
+        pageLockMode: 'share',
+        notFoundErrorCode: 'COMMENT_NOT_FOUND',
+        notFoundTitle: 'Comment Not Found',
+        notFoundDetail: 'Comment not found.',
+        forbiddenDetail: 'You do not have access to comments in this private space.'
+      });
+
+      if (peek.authorId !== auth.userId && auth.role !== 'admin') {
+        throw new AppError({
+          status: 403,
+          title: 'Forbidden',
+          detail: 'Only the comment author or a workspace admin can delete this comment.',
+          errorCode: 'FORBIDDEN'
+        });
+      }
+
+      // Level 11: Discover full comment subtree (depth-capped) and lock ORDER BY id ASC FOR UPDATE
+      const subtreeRes = await tx.execute(sql`
+        WITH RECURSIVE thread AS (
+          SELECT id, ARRAY[id] AS path
+          FROM comments
+          WHERE id = ${commentId} AND page_id = ${peek.pageId}
+          UNION ALL
+          SELECT c.id, t.path || c.id
+          FROM comments c
+          INNER JOIN thread t ON c.parent_comment_id = t.id
+          WHERE c.page_id = ${peek.pageId}
+            AND NOT (c.id = ANY(t.path))
+            AND array_length(t.path, 1) < ${MAX_COMMENT_THREAD_CTE_DEPTH}
+        )
+        SELECT id, MAX(array_length(path, 1))::int AS depth
+        FROM thread
+        GROUP BY id
+      `);
+
+      const subtreeRows = subtreeRes.rows as Array<{ id: string; depth: number }>;
+      const subtreeIds = subtreeRows.map((r) => r.id).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      const maxDepth = subtreeRows.reduce((acc, r) => Math.max(acc, Number(r.depth) || 1), 0);
+
+      if (subtreeIds.length === 0) {
+        throw new AppError({
+          status: 404,
+          title: 'Comment Not Found',
+          detail: 'Comment not found.',
+          errorCode: 'COMMENT_NOT_FOUND'
+        });
+      }
+
+      const lockedComments = await tx
+        .select({ id: comments.id, authorId: comments.authorId })
+        .from(comments)
+        .where(inArray(comments.id, subtreeIds))
+        .orderBy(asc(comments.id))
+        .for('update');
+
+      const lockedTarget = lockedComments.find((r) => r.id === commentId);
+      if (!lockedTarget) {
+        throw new AppError({
+          status: 404,
+          title: 'Comment Not Found',
+          detail: 'Comment not found.',
+          errorCode: 'COMMENT_NOT_FOUND'
+        });
+      }
+      if (lockedTarget.authorId !== auth.userId && auth.role !== 'admin') {
+        throw new AppError({
+          status: 403,
+          title: 'Forbidden',
+          detail: 'Only the comment author or a workspace admin can delete this comment.',
+          errorCode: 'FORBIDDEN'
+        });
+      }
+
+      const lockedSubtreeIds = lockedComments.map((r) => r.id);
+      if (maxDepth < MAX_COMMENT_THREAD_CTE_DEPTH) {
+        const concurrentChild = await tx
+          .select({ id: comments.id })
+          .from(comments)
+          .where(
+            and(
+              eq(comments.pageId, peek.pageId),
+              inArray(comments.parentCommentId, lockedSubtreeIds),
+              notInArray(comments.id, lockedSubtreeIds)
+            )
+          )
+          .limit(1);
+        if (concurrentChild[0]) {
+          throw new RetrySpaceLockError();
+        }
+      }
+
+      // Level 14: Pre-lock cascading notifications ORDER BY id ASC FOR UPDATE before ON DELETE CASCADE
+      await lockNotificationsForCascadeDelete(tx, {
+        workspaceId: auth.workspaceId,
+        commentIds: lockedSubtreeIds
+      });
+
+      const deleted = await tx.delete(comments).where(eq(comments.id, commentId)).returning({ id: comments.id });
+      if (!deleted[0]) {
+        throw new AppError({
+          status: 404,
+          title: 'Comment Not Found',
+          detail: 'Comment not found.',
+          errorCode: 'COMMENT_NOT_FOUND'
+        });
+      }
+
+      return { pageId: peek.pageId, spaceId: space.id, linkedTask };
+    });
+
+    const scope = await resolveSpaceBroadcastScope(deps.db, auth.workspaceId, outcome.spaceId);
+    emitCommentEvent('comment:updated', auth, outcome.pageId, commentId, outcome.linkedTask, scope, clientId);
 
     return c.json({ ok: true, id: commentId });
   });
@@ -430,34 +667,18 @@ export function createCommentsRouter(deps: AppDeps): Hono<AppEnv> {
         });
       }
 
-      // Level 6 -> Level 10: lock space FOR SHARE and verify page is active & accessible inside transaction
-      const { space } = await assertPageAccess(tx, {
+      // Level 6 (spaces FOR SHARE) -> Level 7/9 (linked task FOR SHARE) -> Level 10 (pages FOR SHARE)
+      const { page, space, linkedTask } = await lockAccessiblePageWithLinkedTask(tx, {
         workspaceId: auth.workspaceId,
         pageId: peek.pageId,
         userId: auth.userId,
         role: auth.role,
-        forShareSpace: true,
+        pageLockMode: 'share',
         notFoundErrorCode: 'COMMENT_NOT_FOUND',
         notFoundTitle: 'Comment Not Found',
-        notFoundDetail: 'Comment not found.'
+        notFoundDetail: 'Comment not found.',
+        forbiddenDetail: 'You do not have access to comments in this private space.'
       });
-
-      await tx
-        .select({ id: pages.id })
-        .from(pages)
-        .where(and(eq(pages.id, peek.pageId), eq(pages.workspaceId, auth.workspaceId), isNull(pages.deletedAt)))
-        .for('share')
-        .limit(1);
-
-      const linkedTaskRows = await tx
-        .select({ itemId: databaseItems.id, databaseId: databaseItems.databaseId })
-        .from(databaseItems)
-        .where(and(eq(databaseItems.pageId, peek.pageId), isNull(databaseItems.deletedAt)))
-        .limit(1);
-
-      const linkedTask: LinkedTaskMeta | null = linkedTaskRows[0]
-        ? { itemId: linkedTaskRows[0].itemId, databaseId: linkedTaskRows[0].databaseId }
-        : null;
 
       // Resolve target & descendants (only cascading when target is a root comment), then lock ALL affected rows in ORDER BY id ASC FOR UPDATE
       const threadIdRes = await tx.execute(sql`
@@ -472,6 +693,7 @@ export function createCommentsRouter(deps: AppDeps): Hono<AppEnv> {
           WHERE c.page_id = ${peek.pageId}
             AND (t.parent_comment_id IS NULL OR t.id <> ${commentId})
             AND NOT (c.id = ANY(t.path))
+            AND array_length(t.path, 1) < ${MAX_COMMENT_THREAD_CTE_DEPTH}
         )
         SELECT DISTINCT id FROM thread
       `);
@@ -512,6 +734,27 @@ export function createCommentsRouter(deps: AppDeps): Hono<AppEnv> {
           errorCode: 'COMMENT_NOT_FOUND'
         });
       }
+
+      await insertActivityLogs(tx, [
+        {
+          workspaceId: auth.workspaceId,
+          actorUserId: auth.userId,
+          entityType: 'comment',
+          pageId: peek.pageId,
+          databaseId: linkedTask?.databaseId ?? null,
+          itemId: linkedTask?.itemId ?? null,
+          action: body.isResolved ? 'comment_resolved' : 'comment_reopened',
+          summary: body.isResolved
+            ? `${auth.displayName} đã giải quyết bình luận trên "${truncateText(page.title, 80)}"`
+            : `${auth.displayName} đã mở lại bình luận trên "${truncateText(page.title, 80)}"`,
+          detailsJson: {
+            commentId,
+            isResolved: body.isResolved,
+            affectedCount: updatedRows.length
+          },
+          createdAt: now
+        }
+      ]);
 
       return {
         comment: target,

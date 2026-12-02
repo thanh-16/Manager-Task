@@ -463,11 +463,16 @@ describe('1. Bug #11: UTC+7 Timezone-Safe dueDate & Date Custom Properties', () 
       />
     );
 
-    const dueInput = (await screen.findByLabelText('Hạn hoàn thành')) as HTMLInputElement;
-    const customDateInput = screen.getByLabelText('Ngày phát hành') as HTMLInputElement;
-    expect(dueInput.value).toBe('2026-11-25');
-    expect(customDateInput.value).toBe('2026-11-25');
+    const dueTrigger = await screen.findByLabelText('Hạn hoàn thành');
+    const customDateTrigger = screen.getByLabelText('Ngày phát hành');
+    expect(dueTrigger).toHaveTextContent('25/11/2026');
+    expect(dueTrigger).toHaveAttribute('data-value', '2026-11-25');
+    expect(customDateTrigger).toHaveTextContent('25/11/2026');
+    expect(customDateTrigger).toHaveAttribute('data-value', '2026-11-25');
 
+    fireEvent.click(dueTrigger);
+    const dueInput = screen.getByLabelText('Chọn ngày') as HTMLInputElement;
+    expect(dueInput.value).toBe('2026-11-25');
     fireEvent.change(dueInput, { target: { value: '2026-12-05' } });
     await waitFor(() => {
       expect(sentPatches).toContainEqual({
@@ -476,7 +481,8 @@ describe('1. Bug #11: UTC+7 Timezone-Safe dueDate & Date Custom Properties', () 
       });
     });
 
-    fireEvent.change(dueInput, { target: { value: '' } });
+    fireEvent.click(screen.getByLabelText('Hạn hoàn thành'));
+    fireEvent.click(screen.getByRole('button', { name: 'Xóa ngày' }));
     await waitFor(() => {
       expect(sentPatches).toContainEqual({
         dueDate: null,
@@ -484,6 +490,9 @@ describe('1. Bug #11: UTC+7 Timezone-Safe dueDate & Date Custom Properties', () 
       });
     });
 
+    fireEvent.click(screen.getByLabelText('Ngày phát hành'));
+    const customDateInput = screen.getByLabelText('Chọn ngày') as HTMLInputElement;
+    expect(customDateInput.value).toBe('2026-11-25');
     fireEvent.change(customDateInput, { target: { value: '2026-12-10' } });
     await waitFor(() => {
       expect(sentPatches).toContainEqual({
@@ -521,10 +530,11 @@ describe('1. Bug #11: UTC+7 Timezone-Safe dueDate & Date Custom Properties', () 
       { initialEntries: ['/databases/db-1'] }
     );
 
-    const tableDueInput = (await screen.findByLabelText(
+    const tableDueTrigger = await screen.findByLabelText(
       'Đổi hạn hoàn thành cho Original Task'
-    )) as HTMLInputElement;
-    expect(tableDueInput.value).toBe('2026-11-25');
+    );
+    expect(tableDueTrigger).toHaveTextContent('25/11/2026');
+    expect(tableDueTrigger).toHaveAttribute('data-value', '2026-11-25');
 
     // Switch to List view first to verify 25/11/2026 formatting (never 26/11/2026)
     fireEvent.click(screen.getByRole('tab', { name: 'Danh sách' }));
@@ -535,10 +545,13 @@ describe('1. Bug #11: UTC+7 Timezone-Safe dueDate & Date Custom Properties', () 
 
     // Switch back to Table view and update dueDate -> sends YYYY-MM-DDT00:00:00.000Z
     fireEvent.click(screen.getByRole('tab', { name: 'Bảng chi tiết' }));
-    const tableDueInput2 = (await screen.findByLabelText(
+    const tableDueTrigger2 = await screen.findByLabelText(
       'Đổi hạn hoàn thành cho Original Task'
-    )) as HTMLInputElement;
-    fireEvent.change(tableDueInput2, { target: { value: '2026-11-28' } });
+    );
+    fireEvent.click(tableDueTrigger2);
+    const tableDateInput = screen.getByLabelText('Chọn ngày') as HTMLInputElement;
+    expect(tableDateInput.value).toBe('2026-11-25');
+    fireEvent.change(tableDateInput, { target: { value: '2026-11-28' } });
     await waitFor(() => {
       expect(sentPatches).toContainEqual({
         dueDate: '2026-11-28T00:00:00.000Z',
@@ -1071,7 +1084,7 @@ describe('4. Bug #14: UI Display Parity (Expired Keys, Read-Only Table, Vietname
               type: 'table',
               filtersJson: [],
               sortsJson: [],
-              visiblePropertyKeys: ['status', 'priority', 'due_date'],
+              visiblePropertyKeys: [],
               position: 'a0'
             }
           ],
@@ -1187,7 +1200,7 @@ describe('4. Bug #14: UI Display Parity (Expired Keys, Read-Only Table, Vietname
     );
 
     await screen.findByRole('heading', { name: 'Slugify DB' });
-    fireEvent.click(screen.getByRole('button', { name: 'Thuộc tính' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Quản lý thuộc tính' }));
     const dialog = screen.getByRole('dialog', { name: 'Quản lý thuộc tính' });
 
     // 1. Vietnamese Đ/đ name + colliding Vietnamese options "Độ, Đỏ, Độ"
@@ -1395,8 +1408,10 @@ describe('5. P1 UX & Accessibility: Save Retry, Title MaxLength, beforeunload, M
     fireEvent.click(retryBtn);
     await waitFor(() => {
       expect(screen.getByText('Đã lưu')).toBeInTheDocument();
-      expect(screen.getByText('Phiên bản v2')).toBeInTheDocument();
     });
+    fireEvent.click(screen.getByRole('button', { name: 'Tùy chọn trang' }));
+    expect(screen.getByText('Phiên bản v2')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Tùy chọn trang' }));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(patchCalls[1]).toMatchObject({ title: 'Retryable Page Title', rowVersion: 1 });
 
@@ -1473,7 +1488,8 @@ describe('5. P1 UX & Accessibility: Save Retry, Title MaxLength, beforeunload, M
     expect(cleanUnload.defaultPrevented).toBe(false);
 
     // Direct property patch fails with 500 -> shows "Thử lưu lại" (and NOT "Tải bản mới nhất")
-    fireEvent.change(screen.getByLabelText('Trạng thái'), { target: { value: 'done' } });
+    fireEvent.click(screen.getByLabelText('Trạng thái'));
+    fireEvent.click(screen.getByRole('option', { name: 'Done' }));
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent('Lỗi mạng khi cập nhật task.');
     });

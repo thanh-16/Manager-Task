@@ -1,31 +1,58 @@
 import type {
+  ActivityEntityType,
+  ActivityListResponse,
+  ActivityLogDto,
+  AddFavoriteRequest,
   AdminResetPasswordRequest,
   ApplyTemplateRequest,
+  BulkDeleteItemsRequest,
+  BulkDeleteItemsResponse,
+  BulkUpdateItemsRequest,
+  BulkUpdateItemsResponse,
   ChangePasswordRequest,
   CreateApiKeyRequest,
   CreateCommentRequest,
   CreateDatabaseItemRequest,
   CreateDatabaseRequest,
   CreatePageRequest,
+  CreatePageVersionRequest,
   CreatePropertyRequest,
   CreateSpaceRequest,
   CreateTemplateRequest,
   CreateViewRequest,
   CustomValuesMap,
+  DatabaseColumnCalculation,
   DatabasePropertyType,
+  DatabaseViewConfig,
   DatabaseViewFilter,
   DatabaseViewSort,
   DatabaseViewType,
+  FavoriteItemDto,
+  FavoriteTargetType,
   LockPageRequest,
   LoginRequest,
+  MarkAllNotificationsReadResponse,
+  MarkNotificationReadRequest,
   MoveDatabaseItemRequest,
   MovePageRequest,
+  NotificationActorDto,
+  NotificationDto,
+  NotificationType,
+  NotificationsListResponse,
+  PageFontFamily,
+  PageVersionDetailDto,
+  PageVersionSnapshotReason,
+  PageVersionSummaryDto,
+  PageVersionsListResponse,
   ProblemDetails,
   RegisterUserRequest,
   ResolveCommentRequest,
+  RestorePageVersionResponse,
+  SearchKind,
   SwitchWorkspaceRequest,
   TemplateKind,
   TipTapDoc,
+  UnreadCountResponse,
   UpdateCommentRequest,
   UpdateDatabaseItemRequest,
   UpdateDatabaseRequest,
@@ -36,9 +63,11 @@ import type {
   UpdateSpaceRequest,
   UpdateViewRequest,
   UpdateWorkspaceRequest,
+  UploadDto,
   WorkspaceRole,
   WorkspaceTemplateDto
 } from '@teamdesk/shared';
+export type { UploadDto };
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 
 const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
@@ -281,6 +310,11 @@ export interface PageDetailDto {
     parentPageId: string | null;
     title: string;
     icon: string | null;
+    coverImage?: string | null;
+    coverPosition?: number;
+    fullWidth?: boolean;
+    smallText?: boolean;
+    fontFamily?: PageFontFamily;
     position: string;
     contentJson: TipTapDoc;
     plainText: string;
@@ -333,6 +367,7 @@ export interface DatabaseViewDto {
   filtersJson?: DatabaseViewFilter[];
   sortsJson?: DatabaseViewSort[];
   visiblePropertyKeys?: string[];
+  configJson?: DatabaseViewConfig;
   position: string;
 }
 
@@ -372,7 +407,37 @@ export function extractAppliedPageId(res: ApplyTemplateResponse): string | null 
   return null;
 }
 
-export type { WorkspaceTemplateDto, TemplateKind, DatabaseViewType };
+export type {
+  WorkspaceTemplateDto,
+  TemplateKind,
+  DatabaseViewType,
+  DatabaseViewConfig,
+  DatabaseColumnCalculation,
+  SearchKind,
+  BulkUpdateItemsRequest,
+  BulkUpdateItemsResponse,
+  BulkDeleteItemsRequest,
+  BulkDeleteItemsResponse,
+  FavoriteItemDto,
+  FavoriteTargetType,
+  PageFontFamily,
+  NotificationType,
+  NotificationActorDto,
+  NotificationDto,
+  NotificationsListResponse,
+  UnreadCountResponse,
+  MarkNotificationReadRequest,
+  MarkAllNotificationsReadResponse,
+  ActivityEntityType,
+  ActivityLogDto,
+  ActivityListResponse,
+  PageVersionSnapshotReason,
+  CreatePageVersionRequest,
+  PageVersionSummaryDto,
+  PageVersionDetailDto,
+  PageVersionsListResponse,
+  RestorePageVersionResponse
+};
 
 export interface DatabasePayloadDto {
   database: SidebarDatabaseDto;
@@ -396,6 +461,10 @@ export interface CommentDto {
   parentCommentId: string | null;
   body: string;
   isResolved: boolean;
+  anchorId?: string | null;
+  anchorText?: string | null;
+  anchorFrom?: number | null;
+  anchorTo?: number | null;
   createdAt: string;
   updatedAt: string;
   author: {
@@ -431,8 +500,10 @@ export interface SearchHitDto {
   kind: 'page' | 'task' | 'database';
   pageId: string | null;
   spaceId: string;
+  spaceName?: string | null;
   itemId: string | null;
   databaseId: string | null;
+  databaseName?: string | null;
   statusKey: string | null;
   title: string;
   icon: string | null;
@@ -479,6 +550,15 @@ export interface DatabaseQueryParams {
   limit?: number;
   offset?: number;
   cursor?: string;
+  filters?: DatabaseViewFilter[];
+  sorts?: DatabaseViewSort[];
+  viewId?: string;
+}
+
+export interface SearchOptions {
+  spaceId?: string;
+  kind?: SearchKind;
+  titleOnly?: boolean;
 }
 
 export interface ListMembersParams {
@@ -679,10 +759,25 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body)
     }),
-  getDatabase: (databaseId: string, params?: DatabaseQueryParams) =>
-    apiRequest<DatabasePayloadDto>(
-      `/api/v1/databases/${databaseId}${buildQueryString(params as Record<string, string | number | undefined>)}`
-    ),
+  getDatabase: (databaseId: string, params?: DatabaseQueryParams) => {
+    const queryObj: Record<string, string | number | boolean | undefined> | undefined = params
+      ? {
+          status: params.status,
+          priority: params.priority,
+          assigneeId: params.assigneeId,
+          q: params.q,
+          sortBy: params.sortBy,
+          sortDir: params.sortDir,
+          limit: params.limit,
+          offset: params.offset,
+          cursor: params.cursor,
+          viewId: params.viewId,
+          filters: params.filters !== undefined ? JSON.stringify(params.filters) : undefined,
+          sorts: params.sorts !== undefined ? JSON.stringify(params.sorts) : undefined
+        }
+      : undefined;
+    return apiRequest<DatabasePayloadDto>(`/api/v1/databases/${databaseId}${buildQueryString(queryObj)}`);
+  },
   updateDatabase: (databaseId: string, body: UpdateDatabaseRequest) =>
     apiRequest<{ database: SidebarDatabaseDto }>(`/api/v1/databases/${databaseId}`, {
       method: 'PATCH',
@@ -748,6 +843,16 @@ export const api = {
     apiRequest<{ ok: boolean; id: string }>(`/api/v1/databases/${databaseId}/items/${itemId}`, {
       method: 'DELETE'
     }),
+  bulkUpdateDatabaseItems: (databaseId: string, body: BulkUpdateItemsRequest) =>
+    apiRequest<BulkUpdateItemsResponse>(`/api/v1/databases/${databaseId}/items/bulk-update`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  bulkDeleteDatabaseItems: (databaseId: string, body: BulkDeleteItemsRequest) =>
+    apiRequest<BulkDeleteItemsResponse>(`/api/v1/databases/${databaseId}/items/bulk-delete`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
   moveDatabaseItem: (itemId: string, body: MoveDatabaseItemRequest) =>
     apiRequest<{ item: DatabaseItemSummaryDto }>(`/api/v1/items/${itemId}/move`, {
       method: 'POST',
@@ -755,10 +860,15 @@ export const api = {
     }),
 
   // Search & Integrations
-  search: (q: string, limit = 15) =>
-    apiRequest<{ query: string; items: SearchHitDto[] }>(
-      `/api/v1/search?q=${encodeURIComponent(q)}&limit=${limit}`
-    ),
+  search: (q: string, limit = 15, options?: SearchOptions) => {
+    const sp = new URLSearchParams();
+    sp.set('q', q);
+    sp.set('limit', String(limit));
+    if (options?.spaceId) sp.set('spaceId', options.spaceId);
+    if (options?.kind) sp.set('kind', options.kind);
+    if (options?.titleOnly !== undefined) sp.set('titleOnly', options.titleOnly ? 'true' : 'false');
+    return apiRequest<{ query: string; items: SearchHitDto[] }>(`/api/v1/search?${sp.toString()}`);
+  },
   listApiKeys: (params?: ListApiKeysParams) =>
     apiRequest<{
       items: ApiKeyDto[];
@@ -800,5 +910,65 @@ export const api = {
     apiRequest<ApplyTemplateResponse>(`/api/v1/templates/${templateId}/apply`, {
       method: 'POST',
       body: JSON.stringify(body)
+    }),
+
+  // Favorites
+  listFavorites: () => apiRequest<{ favorites: FavoriteItemDto[] }>('/api/v1/favorites'),
+  addFavorite: (body: AddFavoriteRequest) =>
+    apiRequest<{ favorite: FavoriteItemDto }>('/api/v1/favorites', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  removeFavorite: (targetType: FavoriteTargetType, targetId: string) =>
+    apiRequest<{ removed: boolean }>(`/api/v1/favorites/${targetType}/${targetId}`, {
+      method: 'DELETE'
+    }),
+
+  // Image Uploads
+  uploadImage: (file: File, options?: { signal?: AbortSignal }) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    return apiRequest<{ upload: UploadDto }>('/api/v1/uploads', {
+      method: 'POST',
+      body: formData,
+      ...(options?.signal ? { signal: options.signal } : {})
+    });
+  },
+
+  // Notifications (Inbox)
+  listNotifications: (params?: { unreadOnly?: boolean; type?: NotificationType; limit?: number; offset?: number }) =>
+    apiRequest<NotificationsListResponse>(`/api/v1/notifications${buildQueryString(params)}`),
+  getUnreadNotificationCount: () => apiRequest<UnreadCountResponse>('/api/v1/notifications/unread-count'),
+  markNotificationRead: (notificationId: string, body?: MarkNotificationReadRequest) =>
+    apiRequest<{ notification: NotificationDto }>(`/api/v1/notifications/${notificationId}/read`, {
+      method: 'PATCH',
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {})
+    }),
+  markAllNotificationsRead: () =>
+    apiRequest<MarkAllNotificationsReadResponse>('/api/v1/notifications/read-all', {
+      method: 'POST'
+    }),
+
+  // Activity Logs
+  listPageActivity: (pageId: string, params?: { limit?: number; offset?: number }) =>
+    apiRequest<ActivityListResponse>(`/api/v1/pages/${pageId}/activity${buildQueryString(params)}`),
+  listDatabaseItemActivity: (databaseId: string, itemId: string, params?: { limit?: number; offset?: number }) =>
+    apiRequest<ActivityListResponse>(
+      `/api/v1/databases/${databaseId}/items/${itemId}/activity${buildQueryString(params)}`
+    ),
+
+  // Page Version History
+  listPageVersions: (pageId: string, params?: { limit?: number; offset?: number }) =>
+    apiRequest<PageVersionsListResponse>(`/api/v1/pages/${pageId}/versions${buildQueryString(params)}`),
+  getPageVersion: (pageId: string, versionId: string) =>
+    apiRequest<{ version: PageVersionDetailDto }>(`/api/v1/pages/${pageId}/versions/${versionId}`),
+  createPageVersion: (pageId: string, body?: CreatePageVersionRequest) =>
+    apiRequest<{ version: PageVersionDetailDto }>(`/api/v1/pages/${pageId}/versions`, {
+      method: 'POST',
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {})
+    }),
+  restorePageVersion: (pageId: string, versionId: string) =>
+    apiRequest<RestorePageVersionResponse>(`/api/v1/pages/${pageId}/versions/${versionId}/restore`, {
+      method: 'POST'
     })
 };

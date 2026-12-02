@@ -685,6 +685,105 @@ def trash_row_for_title(page: Page, title: str) -> Locator:
     return page.locator("main div.divide-y > div").filter(has=page.get_by_text(title, exact=True))
 
 
+def open_page_actions_menu(page: Page) -> Locator:
+    """Open the unified Top Bar Page ••• menu and return its menu locator."""
+    menu = page.get_by_role("menu", name=Selectors.PAGE_ACTIONS_MENU)
+    if not menu.is_visible():
+        page.get_by_role("button", name=Selectors.PAGE_ACTIONS_MENU).click()
+        menu.wait_for(timeout=DEFAULT_TIMEOUT_MS)
+    return menu
+
+
+def assert_page_version(page: Page, expected_version: int) -> None:
+    """Verify Phiên bản v{expected_version} inside the Page ••• menu and close the menu cleanly."""
+    menu = open_page_actions_menu(page)
+    menu.get_by_text(f"Phiên bản v{expected_version}").wait_for(timeout=DEFAULT_TIMEOUT_MS)
+    page.keyboard.press("Escape")
+    menu.wait_for(state="detached", timeout=DEFAULT_TIMEOUT_MS)
+
+
+def select_property_option(
+    container: Page | Locator,
+    trigger_label: str,
+    option_label: str,
+) -> None:
+    """Open a Notion-style Popover Picker trigger button and click the matching option."""
+    container.get_by_label(trigger_label).click()
+    page = container if isinstance(container, Page) else container.page
+    listbox = page.get_by_role("listbox")
+    listbox.wait_for(timeout=DEFAULT_TIMEOUT_MS)
+    listbox.get_by_role("option", name=option_label, exact=True).click()
+
+
+def fill_property_date(
+    container: Page | Locator,
+    trigger_label: str,
+    iso_date: str,
+) -> None:
+    """Open a Notion-style Date Popover trigger button and fill the date input."""
+    container.get_by_label(trigger_label).click()
+    page = container if isinstance(container, Page) else container.page
+    popover = page.locator('[data-testid="date-property-popover"]')
+    popover.wait_for(timeout=DEFAULT_TIMEOUT_MS)
+    date_input = popover.get_by_label("Chọn ngày")
+    date_input.fill(iso_date)
+
+
+def add_database_filter_rule(
+    page: Page,
+    property_key: str,
+    value: str,
+    operator: str = "eq",
+) -> None:
+    """Open the M3b Filter Builder popover, add a rule, fill property/operator/value, and close."""
+    popover = page.locator('[data-testid="filter-builder-popover"]')
+    if not popover.is_visible():
+        page.locator('[data-testid="toolbar-filter-btn"]').click()
+        popover.wait_for(timeout=DEFAULT_TIMEOUT_MS)
+    popover.get_by_role("button", name="Thêm bộ lọc").click()
+    idx = popover.locator('[data-testid^="filter-rule-row-"]').count()
+    popover.get_by_label(f"Thuộc tính lọc {idx}").select_option(property_key)
+    if operator != "eq":
+        popover.get_by_label(f"Toán tử lọc {idx}").select_option(operator)
+    val_el = popover.get_by_label(f"Giá trị lọc {idx}")
+    tag = val_el.evaluate("el => el.tagName.toLowerCase()")
+    if tag == "select":
+        val_el.select_option(value)
+    else:
+        val_el.fill(value)
+    page.keyboard.press("Escape")
+    popover.wait_for(state="detached", timeout=DEFAULT_TIMEOUT_MS)
+
+
+def clear_database_filters(page: Page) -> None:
+    """Open the M3b Filter Builder popover, clear all filter rules, and close."""
+    popover = page.locator('[data-testid="filter-builder-popover"]')
+    if not popover.is_visible():
+        page.locator('[data-testid="toolbar-filter-btn"]').click()
+        popover.wait_for(timeout=DEFAULT_TIMEOUT_MS)
+    popover.get_by_role("button", name="Xóa lọc").click()
+    page.keyboard.press("Escape")
+    popover.wait_for(state="detached", timeout=DEFAULT_TIMEOUT_MS)
+
+
+def set_database_sort(
+    page: Page,
+    property_key: str,
+    direction: str = "asc",
+) -> None:
+    """Open the M3b Multi-Sort Builder popover, configure primary sort rule, and close."""
+    popover = page.locator('[data-testid="sort-builder-popover"]')
+    if not popover.is_visible():
+        page.locator('[data-testid="toolbar-sort-btn"]').click()
+        popover.wait_for(timeout=DEFAULT_TIMEOUT_MS)
+    if popover.locator('[data-testid^="sort-rule-row-"]').count() == 0:
+        popover.get_by_role("button", name="Thêm sắp xếp").click()
+    popover.get_by_label("Thuộc tính sắp xếp 1").select_option(property_key)
+    popover.get_by_label("Chiều sắp xếp 1").select_option(direction)
+    page.keyboard.press("Escape")
+    popover.wait_for(state="detached", timeout=DEFAULT_TIMEOUT_MS)
+
+
 def assert_no_horizontal_overflow(page: Page, label: str, tolerance_px: int = 2) -> None:
     metrics = page.evaluate(
         "() => ({ scrollW: document.documentElement.scrollWidth, innerW: window.innerWidth })"

@@ -233,6 +233,10 @@ describe('1. BlockEditor Slash Menu, Callouts, Links, Export & Reset Guard', () 
     const blockquote = container.querySelector('blockquote[data-callout-variant="tip"]');
     expect(blockquote).toBeInTheDocument();
 
+    // Static toolbar is collapsed by default; expand toggleable compact toolbar
+    expect(screen.queryByRole('toolbar', { name: 'Thanh định dạng văn bản' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Hiện thanh định dạng' }));
+
     // Verify H3, Divider, Link, Undo/Redo, and Markdown copy buttons exist
     expect(screen.getByRole('button', { name: 'Heading 3' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Đường kẻ ngang' })).toBeInTheDocument();
@@ -411,9 +415,17 @@ describe('1. BlockEditor Slash Menu, Callouts, Links, Export & Reset Guard', () 
     await act(async () => {
       const codeEl = pm.querySelector('pre code')!;
       const sel = window.getSelection();
-      if (sel && codeEl.firstChild) {
+      let leafText: Node | null = codeEl.lastChild;
+      while (leafText && leafText.nodeType !== Node.TEXT_NODE && leafText.lastChild) {
+        leafText = leafText.lastChild;
+      }
+      if (sel) {
         const range = document.createRange();
-        range.setStart(codeEl.firstChild, codeEl.firstChild.textContent?.length ?? 0);
+        if (leafText && leafText.nodeType === Node.TEXT_NODE) {
+          range.setStart(leafText, leafText.textContent?.length ?? 0);
+        } else {
+          range.setStart(codeEl, codeEl.childNodes.length);
+        }
         range.collapse(true);
         sel.removeAllRanges();
         sel.addRange(range);
@@ -609,6 +621,7 @@ describe('1. BlockEditor Slash Menu, Callouts, Links, Export & Reset Guard', () 
     expect(onChange).not.toHaveBeenCalled();
 
     // Link Popover has noValidate and accepts relative /docs/intro & #section while rejecting invalid strings
+    fireEvent.click(screen.getByRole('button', { name: 'Hiện thanh định dạng' }));
     fireEvent.click(screen.getByRole('button', { name: 'Chèn liên kết' }));
     const urlInput = screen.getByPlaceholderText('https://...') as HTMLInputElement;
     const form = urlInput.closest('form') as HTMLFormElement;
@@ -653,6 +666,14 @@ describe('1. BlockEditor Slash Menu, Callouts, Links, Export & Reset Guard', () 
         sel.addRange(range);
       }
     });
+    expect(pm.contains(document.activeElement)).toBe(true);
+
+    // Expand toggleable compact toolbar without stealing focus from .ProseMirror
+    const toggleToolbarBtn = screen.getByRole('button', { name: 'Hiện thanh định dạng' });
+    const toggleMouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    toggleToolbarBtn.dispatchEvent(toggleMouseDown);
+    expect(toggleMouseDown.defaultPrevented).toBe(true);
+    fireEvent.click(toggleToolbarBtn);
     expect(pm.contains(document.activeElement)).toBe(true);
 
     const boldBtn = screen.getByRole('button', { name: 'Đậm' });
@@ -861,16 +882,18 @@ describe('2. PageEditorPage Flush on Unmount, 409 Reload, Actions, Hosted DBs & 
     await waitFor(() => {
       expect((screen.getByLabelText('Tiêu đề trang') as HTMLInputElement).value).toBe('Latest v2 Title');
     });
+    fireEvent.click(screen.getByRole('button', { name: 'Tùy chọn trang' }));
     expect(screen.getByText('Phiên bản v2')).toBeInTheDocument();
 
     // Lock error surfaces role="alert"
-    fireEvent.click(screen.getByRole('button', { name: 'Khóa trang' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Khóa trang' }));
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent('Không đủ quyền khóa trang.');
     });
 
     // Duplicate navigates to /pages/pg-dup
-    fireEvent.click(screen.getByRole('button', { name: 'Nhân bản' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Tùy chọn trang' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Nhân bản' }));
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
         expect.stringContaining('/api/v1/pages/pg-1/duplicate'),
@@ -953,8 +976,9 @@ describe('2. PageEditorPage Flush on Unmount, 409 Reload, Actions, Hosted DBs & 
     expect(screen.getByRole('link', { name: 'Mở trong Bảng Task' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Thêm trang con' })).not.toBeInTheDocument();
 
-    const statusSelect = screen.getByLabelText('Trạng thái công việc');
-    fireEvent.change(statusSelect, { target: { value: 'done' } });
+    const statusTrigger = screen.getByLabelText('Trạng thái');
+    fireEvent.click(statusTrigger);
+    fireEvent.click(screen.getByRole('option', { name: 'Done' }));
     await waitFor(() => {
       const patchCall = fetchMock.mock.calls.find(
         ([u, i]) => String(u).includes('/api/v1/databases/db-1/items/item-1') && i?.method === 'PATCH'
@@ -1103,8 +1127,9 @@ describe('2. PageEditorPage Flush on Unmount, 409 Reload, Actions, Hosted DBs & 
 
     await waitFor(() => {
       expect(screen.getByText('Đã lưu')).toBeInTheDocument();
-      expect(screen.getByText('Phiên bản v2')).toBeInTheDocument();
     });
+    fireEvent.click(screen.getByRole('button', { name: 'Tùy chọn trang' }));
+    expect(screen.getByText('Phiên bản v2')).toBeInTheDocument();
   });
 
   it('flushes dirty pg-1 on warm-cache navigation to cached pg-2, keeps autosave working on pg-2, and skips flush when leaving a 409 conflicted page', async () => {
@@ -1237,8 +1262,10 @@ describe('2. PageEditorPage Flush on Unmount, 409 Reload, Actions, Hosted DBs & 
         rowVersion: 4
       });
       expect(screen.getByText('Đã lưu')).toBeInTheDocument();
-      expect(screen.getByText('Phiên bản v5')).toBeInTheDocument();
     });
+    fireEvent.click(screen.getByRole('button', { name: 'Tùy chọn trang' }));
+    expect(screen.getByText('Phiên bản v5')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Tùy chọn trang' }));
 
     // 4. Trigger 409 conflict on pg-2, then navigate to uncached pg-3 -> must NOT send spurious PATCH for pg-2
     failPg2With409 = true;
@@ -1325,7 +1352,9 @@ describe('2. PageEditorPage Flush on Unmount, 409 Reload, Actions, Hosted DBs & 
     });
 
     expect(screen.queryByText('Đã lưu')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Tùy chọn trang' }));
     expect(screen.getByText('Phiên bản v2')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Tùy chọn trang' }));
     expect(titleInput.value).toBe('Second Edit');
 
     // Advance debounce for second edit -> PATCH #2 uses rowVersion: 2
@@ -1350,8 +1379,10 @@ describe('2. PageEditorPage Flush on Unmount, 409 Reload, Actions, Hosted DBs & 
 
     await waitFor(() => {
       expect(screen.getByText('Đã lưu')).toBeInTheDocument();
-      expect(screen.getByText('Phiên bản v3')).toBeInTheDocument();
     });
+    fireEvent.click(screen.getByRole('button', { name: 'Tùy chọn trang' }));
+    expect(screen.getByText('Phiên bản v3')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Tùy chọn trang' }));
 
     // Now start Edit 3, let PATCH #3 go in flight, type Edit 4 while in flight, and unmount -> keepalive PATCH #4 fires after #3 settles
     vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -1905,20 +1936,23 @@ describe('4. KanbanBoard Fractional Ordering, DatabasePage Table Inline Edit, Vi
     expect(screen.getByRole('button', { name: 'Trang sau' })).toBeEnabled();
 
     // Sort away from position -> DnD disabled + quick reset button visible
-    fireEvent.change(screen.getByLabelText('Sắp xếp'), { target: { value: 'title' } });
+    fireEvent.click(screen.getByTestId('toolbar-sort-btn'));
+    const sortPop = screen.getByTestId('sort-builder-popover');
+    fireEvent.click(within(sortPop).getByRole('button', { name: 'Thêm sắp xếp' }));
     expect(screen.getByRole('button', { name: 'Về thứ tự cột' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Về thứ tự cột' }));
 
     // Switch to Table view
     fireEvent.click(screen.getByRole('tab', { name: 'Bảng chi tiết' }));
-    const statusSelect = screen.getByLabelText('Đổi trạng thái cho First Task') as HTMLSelectElement;
-    const prioritySelect = screen.getByLabelText('Đổi ưu tiên cho First Task') as HTMLSelectElement;
+    const statusTrigger = screen.getByLabelText('Đổi trạng thái cho First Task') as HTMLButtonElement;
+    const priorityTrigger = screen.getByLabelText('Đổi ưu tiên cho First Task') as HTMLButtonElement;
 
-    // Trigger inline status patch -> row controls disabled while pending
-    fireEvent.change(statusSelect, { target: { value: 'done' } });
+    // Trigger inline status patch via Popover Picker -> row controls disabled while pending
+    fireEvent.click(statusTrigger);
+    fireEvent.click(within(screen.getByRole('listbox')).getByRole('option', { name: 'Done' }));
     await waitFor(() => {
-      expect(statusSelect).toBeDisabled();
-      expect(prioritySelect).toBeDisabled();
+      expect(statusTrigger).toBeDisabled();
+      expect(priorityTrigger).toBeDisabled();
     });
 
     // Resolve patch -> row controls re-enabled and updated rowVersion synced
@@ -1930,10 +1964,11 @@ describe('4. KanbanBoard Fractional Ordering, DatabasePage Table Inline Edit, Vi
       );
     });
     await waitFor(() => {
-      expect(statusSelect).toBeEnabled();
+      expect(statusTrigger).toBeEnabled();
     });
 
-    // Inline custom number edit
+    // Inline custom number edit (click flat cell button to activate inline borderless input)
+    fireEvent.click(screen.getByLabelText('Story Points cho First Task'));
     const pointsInput = screen.getByLabelText('Story Points cho First Task') as HTMLInputElement;
     fireEvent.change(pointsInput, { target: { value: '13' } });
     fireEvent.blur(pointsInput);
@@ -1951,14 +1986,14 @@ describe('4. KanbanBoard Fractional Ordering, DatabasePage Table Inline Edit, Vi
     fireEvent.click(screen.getByRole('tab', { name: 'Danh sách gọn' }));
     expect(screen.getAllByTitle('Bình luận đang mở').length).toBeGreaterThanOrEqual(2);
 
-    // Open Create Task modal and close with Escape
-    fireEvent.click(screen.getByRole('button', { name: 'Tạo Task mới' }));
-    expect(screen.getByRole('dialog', { name: 'Tạo Task mới' })).toBeInTheDocument();
-    fireEvent.keyDown(window, { key: 'Escape' });
-    expect(screen.queryByRole('dialog', { name: 'Tạo Task mới' })).not.toBeInTheDocument();
+    // Open Split "Tạo mới ▾" template menu and close with Escape
+    fireEvent.click(screen.getByRole('button', { name: 'Tạo mới từ mẫu' }));
+    expect(screen.getByRole('menu', { name: 'Tạo mới từ mẫu' })).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('menu', { name: 'Tạo mới từ mẫu' })).not.toBeInTheDocument();
 
     // Open Properties modal, add a custom property, and verify Xóa thuộc tính confirmation modal (cancel + confirm)
-    fireEvent.click(screen.getByRole('button', { name: 'Thuộc tính' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Quản lý thuộc tính' }));
     const propDialog = screen.getByRole('dialog', { name: 'Quản lý thuộc tính' });
     fireEvent.change(within(propDialog).getByPlaceholderText('Ví dụ: Story Points'), {
       target: { value: 'QA Owner' }
@@ -2179,11 +2214,11 @@ describe('4. KanbanBoard Fractional Ordering, DatabasePage Table Inline Edit, Vi
     await waitFor(() => {
       expect(screen.getByRole('tab', { name: 'Bảng Đã Xong' })).toHaveAttribute('aria-selected', 'true');
       expect(screen.getByRole('table')).toBeInTheDocument();
-      expect((screen.getByLabelText('Lọc theo trạng thái') as HTMLSelectElement).value).toBe('done');
-      expect((screen.getByLabelText('Sắp xếp') as HTMLSelectElement).value).toBe('title');
+      expect(screen.getByTestId('filter-count-badge')).toHaveTextContent('1');
+      expect(screen.getByTestId('sort-count-badge')).toHaveTextContent('1');
     });
 
-    // 2. View CRUD: create a view, save view, then delete implicit views[0]
+    // 2. View CRUD: create a view, edit filter, save view for everyone, then delete implicit views[0]
     fireEvent.click(screen.getByRole('button', { name: 'Tạo view' }));
     const createViewDialog = screen.getByRole('dialog', { name: 'Tạo chế độ xem mới' });
     fireEvent.change(within(createViewDialog).getByPlaceholderText('Ví dụ: Sprint hiện tại'), {
@@ -2195,11 +2230,14 @@ describe('4. KanbanBoard Fractional Ordering, DatabasePage Table Inline Edit, Vi
     await waitFor(() => {
       expect(screen.getByRole('tab', { name: 'Sprint List' })).toHaveAttribute('aria-selected', 'true');
     });
-    expect((screen.getByLabelText('Lọc theo trạng thái') as HTMLSelectElement).value).toBe('');
-    expect((screen.getByLabelText('Sắp xếp') as HTMLSelectElement).value).toBe('position');
+    expect(screen.queryByTestId('filter-count-badge')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('sort-count-badge')).not.toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText('Lọc theo trạng thái'), { target: { value: 'todo' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Lưu view' }));
+    fireEvent.click(screen.getByTestId('toolbar-filter-btn'));
+    const filterPop1 = screen.getByTestId('filter-builder-popover');
+    fireEvent.click(within(filterPop1).getByRole('button', { name: 'Thêm bộ lọc' }));
+    fireEvent.change(within(filterPop1).getByLabelText('Giá trị lọc 1'), { target: { value: 'todo' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Lưu cho mọi người' }));
     await waitFor(() => {
       expect(currentViews.find((v) => v.id === 'v-list-created')?.filtersJson).toEqual([
         { propertyKey: 'status', operator: 'eq', value: 'todo' }
@@ -2219,8 +2257,9 @@ describe('4. KanbanBoard Fractional Ordering, DatabasePage Table Inline Edit, Vi
     await screen.findByRole('heading', { name: 'View Sync DB' });
     expect(screen.getByTestId('kanban-col-todo')).toBeInTheDocument();
 
-    // Cancel path on Xóa view: opens confirmation dialog, Hủy closes without calling DELETE
-    fireEvent.click(screen.getByRole('button', { name: 'Xóa view' }));
+    // Cancel path on Xóa chế độ xem: opens View Settings Popover -> confirmation dialog -> Hủy closes without calling DELETE
+    fireEvent.click(screen.getByRole('tab', { name: 'Kanban Default' }));
+    fireEvent.click(within(screen.getByTestId('view-settings-popover')).getByRole('button', { name: 'Xóa chế độ xem' }));
     const confirmDeleteViewDialog = screen.getByRole('dialog', { name: 'Xác nhận xóa chế độ xem' });
     expect(confirmDeleteViewDialog).toHaveTextContent('Kanban Default');
     fireEvent.click(within(confirmDeleteViewDialog).getByRole('button', { name: 'Hủy' }));
@@ -2228,8 +2267,9 @@ describe('4. KanbanBoard Fractional Ordering, DatabasePage Table Inline Edit, Vi
     expect(screen.getByTestId('kanban-col-todo')).toBeInTheDocument();
     expect(deleteBoardViewCalls).toBe(0);
 
-    // Confirm path on Xóa view: calls DELETE and switches to Table view
-    fireEvent.click(screen.getByRole('button', { name: 'Xóa view' }));
+    // Confirm path on Xóa chế độ xem: calls DELETE and switches to Table view
+    fireEvent.click(screen.getByRole('tab', { name: 'Kanban Default' }));
+    fireEvent.click(within(screen.getByTestId('view-settings-popover')).getByRole('button', { name: 'Xóa chế độ xem' }));
     const confirmDeleteViewDialog2 = screen.getByRole('dialog', { name: 'Xác nhận xóa chế độ xem' });
     fireEvent.click(within(confirmDeleteViewDialog2).getByRole('button', { name: 'Xác nhận xóa' }));
     await waitFor(() => {
@@ -2254,12 +2294,16 @@ describe('4. KanbanBoard Fractional Ordering, DatabasePage Table Inline Edit, Vi
     });
 
     requestedUrls.length = 0;
-    fireEvent.change(screen.getByLabelText('Lọc theo trạng thái'), { target: { value: 'todo' } });
+    fireEvent.click(screen.getByTestId('toolbar-filter-btn'));
+    const filterPop2 = screen.getByTestId('filter-builder-popover');
+    fireEvent.change(within(filterPop2).getByLabelText('Giá trị lọc 1'), { target: { value: 'todo' } });
     await waitFor(() => {
-      expect(requestedUrls.some((u) => u.includes('status=todo'))).toBe(true);
+      expect(requestedUrls.some((u) => decodeURIComponent(u).includes('"value":"todo"'))).toBe(true);
     });
     // Must NEVER emit a stale offset=50 request with the new filter
-    expect(requestedUrls.some((u) => u.includes('status=todo') && u.includes('offset=50'))).toBe(false);
+    expect(
+      requestedUrls.some((u) => decodeURIComponent(u).includes('"value":"todo"') && u.includes('offset=50'))
+    ).toBe(false);
   });
 
   it('updates aria-selected synchronously on EVERY React.Profiler commit when switching views in MemoryRouter & BrowserRouter', async () => {
@@ -2455,16 +2499,17 @@ describe('4. KanbanBoard Fractional Ordering, DatabasePage Table Inline Edit, Vi
 
     await screen.findByRole('heading', { name: 'Create View Reset DB' });
     await waitFor(() => {
-      expect((screen.getByLabelText('Lọc theo trạng thái') as HTMLSelectElement).value).toBe('todo');
-      expect((screen.getByLabelText('Sắp xếp') as HTMLSelectElement).value).toBe('title');
+      expect(screen.getByTestId('filter-count-badge')).toHaveTextContent('1');
+      expect(screen.getByTestId('sort-count-badge')).toHaveTextContent('1');
     });
 
     // Also type quick-search query (q) before creating new view
+    fireEvent.click(screen.getByTestId('toolbar-search-toggle'));
     const quickSearch = screen.getByLabelText('Lọc task theo từ khóa') as HTMLInputElement;
     fireEvent.change(quickSearch, { target: { value: 'First' } });
     expect(quickSearch.value).toBe('First');
 
-    // Create a fresh table view -> must reset statusFilter, sortBy, and q cleanly
+    // Create a fresh table view -> must reset filters, sorts, and q cleanly
     fireEvent.click(screen.getByRole('button', { name: 'Tạo view' }));
     const dialog = screen.getByRole('dialog', { name: 'Tạo chế độ xem mới' });
     fireEvent.change(within(dialog).getByPlaceholderText('Ví dụ: Sprint hiện tại'), {
@@ -2477,8 +2522,8 @@ describe('4. KanbanBoard Fractional Ordering, DatabasePage Table Inline Edit, Vi
     await waitFor(() => {
       expect(screen.getByRole('tab', { name: 'Clean Table' })).toHaveAttribute('aria-selected', 'true');
       expect(screen.getByRole('table')).toBeInTheDocument();
-      expect((screen.getByLabelText('Lọc theo trạng thái') as HTMLSelectElement).value).toBe('');
-      expect((screen.getByLabelText('Sắp xếp') as HTMLSelectElement).value).toBe('position');
+      expect(screen.queryByTestId('filter-count-badge')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('sort-count-badge')).not.toBeInTheDocument();
       expect((screen.getByLabelText('Lọc task theo từ khóa') as HTMLInputElement).value).toBe('');
     });
   });
@@ -2561,13 +2606,16 @@ describe('4. KanbanBoard Fractional Ordering, DatabasePage Table Inline Edit, Vi
                     if (!triggeredDeleteOnCommit1 && selectedTabs.includes('Table B')) {
                       triggeredDeleteOnCommit1 = true;
                       deleteObservedRouterViewParam = latestRouterViewParam;
-                      const deleteBtn = Array.from(container.querySelectorAll('button')).find(
-                        (b) => b.textContent?.trim() === 'Xóa view'
+                      const activeTab = container.querySelector<HTMLButtonElement>(
+                        '[role="tab"][aria-selected="true"]'
                       );
                       queueMicrotask(() => {
-                        deleteBtn?.click();
+                        activeTab?.click();
                       });
                     } else if (triggeredDeleteOnCommit1 && !confirmedDeleteOnDialog) {
+                      const settingsPopover = document.body.querySelector(
+                        '[data-testid="view-settings-popover"]'
+                      );
                       const confirmDialog = container.querySelector(
                         '[role="dialog"][aria-label="Xác nhận xóa chế độ xem"]'
                       );
@@ -2578,6 +2626,13 @@ describe('4. KanbanBoard Fractional Ordering, DatabasePage Table Inline Edit, Vi
                         );
                         queueMicrotask(() => {
                           confirmBtn?.click();
+                        });
+                      } else if (settingsPopover) {
+                        const deleteBtn = Array.from(settingsPopover.querySelectorAll('button')).find(
+                          (b) => b.textContent?.trim() === 'Xóa chế độ xem'
+                        );
+                        queueMicrotask(() => {
+                          deleteBtn?.click();
                         });
                       }
                     } else if (
@@ -2774,7 +2829,8 @@ describe('4. KanbanBoard Fractional Ordering, DatabasePage Table Inline Edit, Vi
     expect(screen.getByRole('tab', { name: 'Board A' })).toHaveAttribute('aria-selected', 'true');
 
     // Start deleting view-a (confirm modal -> stays in-flight), then immediately switch to surviving view-c
-    fireEvent.click(screen.getByRole('button', { name: 'Xóa view' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Board A' }));
+    fireEvent.click(within(screen.getByTestId('view-settings-popover')).getByRole('button', { name: 'Xóa chế độ xem' }));
     const deleteViewDialog = screen.getByRole('dialog', { name: 'Xác nhận xóa chế độ xem' });
     fireEvent.click(within(deleteViewDialog).getByRole('button', { name: 'Xác nhận xóa' }));
     fireEvent.click(screen.getByRole('tab', { name: 'List C' }));
@@ -2909,7 +2965,8 @@ describe('5. SidePeekDrawer Editor Stability, Flush on Close, 409 Reload & Custo
     });
 
     // Trigger 409 conflict via status change -> click "Tải bản mới nhất"
-    fireEvent.change(screen.getByLabelText('Trạng thái'), { target: { value: 'done' } });
+    fireEvent.click(screen.getByLabelText('Trạng thái'));
+    fireEvent.click(screen.getByRole('option', { name: 'Done' }));
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent('Task đã thay đổi phiên bản.');
     });
@@ -3046,6 +3103,7 @@ describe('5. SidePeekDrawer Editor Stability, Flush on Close, 409 Reload & Custo
     expect(screen.queryByRole('listbox', { name: 'Slash Command Menu' })).not.toBeInTheDocument();
     expect(onClose1).not.toHaveBeenCalled();
 
+    fireEvent.click(screen.getByRole('button', { name: 'Hiện thanh định dạng' }));
     fireEvent.click(screen.getByRole('button', { name: 'Chèn liên kết' }));
     const linkInput = screen.getByPlaceholderText('https://...');
     fireEvent.keyDown(linkInput, { key: 'Escape' });
@@ -3288,7 +3346,8 @@ describe('5. SidePeekDrawer Editor Stability, Flush on Close, 409 Reload & Custo
     const titleInput = (await screen.findByLabelText('Tiêu đề Task')) as HTMLInputElement;
 
     // Property patch sets "Đã lưu"
-    fireEvent.change(screen.getByLabelText('Trạng thái'), { target: { value: 'in_progress' } });
+    fireEvent.click(screen.getByLabelText('Trạng thái'));
+    fireEvent.click(screen.getByRole('option', { name: 'In Progress' }));
     await screen.findByText('Đã lưu');
 
     // Editing title immediately clears "Đã lưu" while debounce is pending
@@ -3311,6 +3370,7 @@ describe('5. SidePeekDrawer Editor Stability, Flush on Close, 409 Reload & Custo
     await screen.findByText('Đã lưu');
 
     // Editing BlockEditor body immediately clears "Đã lưu" while 600ms debounce is pending
+    fireEvent.click(screen.getByRole('button', { name: 'Hiện thanh định dạng' }));
     fireEvent.click(screen.getByRole('button', { name: 'Heading 3' }));
     await waitFor(() => {
       expect(screen.queryByText('Đã lưu')).not.toBeInTheDocument();
@@ -3449,6 +3509,7 @@ describe('5. SidePeekDrawer Editor Stability, Flush on Close, 409 Reload & Custo
     const titleInput = (await screen.findByLabelText('Tiêu đề Task')) as HTMLInputElement;
 
     // 1. Trigger body edit and wait 600ms so saveBody is in-flight (server bumps 1 -> 2)
+    fireEvent.click(screen.getByRole('button', { name: 'Hiện thanh định dạng' }));
     fireEvent.click(screen.getByRole('button', { name: 'Heading 3' }));
     await waitFor(() => {
       expect(sentPageRowVersions).toEqual([1]);
@@ -3563,7 +3624,8 @@ describe('5. SidePeekDrawer Editor Stability, Flush on Close, 409 Reload & Custo
     });
 
     // Next property patch must use rowVersion: 2 (from PATCH #1), NOT 9 from background refetch
-    fireEvent.change(screen.getByLabelText('Trạng thái'), { target: { value: 'in_progress' } });
+    fireEvent.click(screen.getByLabelText('Trạng thái'));
+    fireEvent.click(screen.getByRole('option', { name: 'In Progress' }));
     await waitFor(() => {
       expect(sentRowVersions).toEqual([1, 2]);
     });

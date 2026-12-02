@@ -27,11 +27,18 @@ from e2e_helpers import (
     E2EContext,
     TestCase,
     WsClient,
+    add_database_filter_rule,
     assert_no_horizontal_overflow,
+    assert_page_version,
     assert_status,
+    clear_database_filters,
     drag_kanban_card_to_column,
+    fill_property_date,
     http_to_ws_url,
     login_via_ui,
+    open_page_actions_menu,
+    select_property_option,
+    set_database_sort,
     trash_row_for_title,
     visible_sidebar,
 )
@@ -283,7 +290,8 @@ def t1_02_05_viewer_read_only_ui_enforcement(ctx: E2EContext) -> None:
         page.get_by_text("Tài khoản Viewer chỉ có quyền xem thảo luận.").wait_for(timeout=DEFAULT_TIMEOUT_MS)
 
         page.goto(f"{ctx.web_url}/databases/{seed['database']['id']}", wait_until="networkidle")
-        assert page.get_by_role("button", name="Tạo Task mới").count() == 0
+        assert page.get_by_role("button", name=Selectors.CREATE_TASK_SPLIT_BTN, exact=True).count() == 0
+        assert page.get_by_role("button", name=Selectors.CREATE_TASK_SPLIT_MENU).count() == 0
         assert page.get_by_role("button", name="Thêm task").count() == 0
 
         page.goto(f"{ctx.web_url}/trash", wait_until="networkidle")
@@ -654,13 +662,13 @@ def t1_06_02_page_autosave_and_version_increment(ctx: E2EContext) -> None:
     try:
         page = bctx.new_page()
         page.goto(f"{ctx.web_url}/pages/{ep_page['id']}", wait_until="networkidle")
-        page.get_by_text("Phiên bản v1").wait_for(timeout=DEFAULT_TIMEOUT_MS)
+        assert_page_version(page, 1)
 
         editor = page.locator(Selectors.PROSEMIRROR)
         editor.click()
         page.keyboard.type("AutoSave persistent body line")
         page.wait_for_selector(f"text={Selectors.PAGE_SAVE_DONE}", timeout=DEFAULT_TIMEOUT_MS)
-        page.get_by_text("Phiên bản v2").wait_for(timeout=DEFAULT_TIMEOUT_MS)
+        assert_page_version(page, 2)
 
         page.reload(wait_until="networkidle")
         editor.get_by_text("AutoSave persistent body line").wait_for(timeout=DEFAULT_TIMEOUT_MS)
@@ -717,12 +725,16 @@ def t1_06_05_lock_soft_delete_restore_and_permanent_delete(ctx: E2EContext) -> N
         page = bctx.new_page()
         page.goto(f"{ctx.web_url}/pages/{ep_page['id']}", wait_until="networkidle")
 
-        page.get_by_role("button", name=Selectors.PAGE_LOCK_BTN).click()
+        menu = open_page_actions_menu(page)
+        menu.get_by_role("menuitem", name=Selectors.PAGE_LOCK_BTN).click()
         page.wait_for_selector("text=Immutability Lock", timeout=DEFAULT_TIMEOUT_MS)
-        page.get_by_role("button", name=Selectors.PAGE_UNLOCK_BTN, exact=True).click()
-        page.wait_for_selector(f"text={Selectors.PAGE_LOCK_BTN}", timeout=DEFAULT_TIMEOUT_MS)
+        menu = open_page_actions_menu(page)
+        menu.get_by_role("menuitem", name=Selectors.PAGE_UNLOCK_BTN, exact=True).click()
+        page.get_by_text("Immutability Lock").wait_for(state="detached", timeout=DEFAULT_TIMEOUT_MS)
 
-        page.get_by_role("button", name="Xóa", exact=True).click()
+        menu = open_page_actions_menu(page)
+        menu.get_by_role("menuitem", name=Selectors.PAGE_LOCK_BTN).wait_for(timeout=DEFAULT_TIMEOUT_MS)
+        menu.get_by_role("menuitem", name="Xóa", exact=True).click()
         page.wait_for_url("**/spaces/**", timeout=DEFAULT_TIMEOUT_MS)
 
         page.goto(f"{ctx.web_url}/trash", wait_until="networkidle")
@@ -733,7 +745,8 @@ def t1_06_05_lock_soft_delete_restore_and_permanent_delete(ctx: E2EContext) -> N
 
         # Delete again and permanently purge via Trash confirm modal
         page.goto(f"{ctx.web_url}/pages/{ep_page['id']}", wait_until="networkidle")
-        page.get_by_role("button", name="Xóa", exact=True).click()
+        menu = open_page_actions_menu(page)
+        menu.get_by_role("menuitem", name="Xóa", exact=True).click()
         page.wait_for_url("**/spaces/**", timeout=DEFAULT_TIMEOUT_MS)
         page.goto(f"{ctx.web_url}/trash", wait_until="networkidle")
 
@@ -795,12 +808,15 @@ def t1_07_02_quick_add_modal_create_and_kanban_dnd(ctx: E2EContext) -> None:
         page.get_by_role("button", name="Thêm", exact=True).click()
         page.locator(f'[data-testid="kanban-col-todo"] >> text={quick_title}').wait_for(timeout=DEFAULT_TIMEOUT_MS)
 
-        # Modal create
-        page.get_by_role("button", name="Tạo Task mới").click()
-        dialog = page.get_by_role("dialog")
-        dialog.get_by_placeholder(Selectors.CREATE_TASK_MODAL_TITLE_PH).fill(modal_title)
-        dialog.get_by_placeholder(Selectors.CREATE_TASK_MODAL_MD_PH).fill("## Spec\n- [ ] Check")
-        dialog.get_by_role("button", name="Tạo Task", exact=True).click()
+        # Instant create via Split "Tạo mới" button -> opens Side-Peek directly
+        page.get_by_role("button", name=Selectors.CREATE_TASK_SPLIT_BTN, exact=True).click()
+        drawer = page.get_by_role("dialog", name=Selectors.SIDE_PEEK_DIALOG)
+        drawer.wait_for(timeout=DEFAULT_TIMEOUT_MS)
+        drawer.get_by_label("Tiêu đề Task").fill(modal_title)
+        drawer.locator(Selectors.PROSEMIRROR).click()
+        page.keyboard.type("Spec Check")
+        drawer.get_by_text(Selectors.PAGE_SAVE_DONE).wait_for(timeout=DEFAULT_TIMEOUT_MS)
+        drawer.get_by_label(Selectors.SIDE_PEEK_CLOSE).click()
         page.locator(f'[data-testid="kanban-col-todo"] >> text={modal_title}').wait_for(timeout=DEFAULT_TIMEOUT_MS)
 
         # Drag quick_title card from todo -> in_progress & track both UI-created items for teardown
@@ -840,18 +856,22 @@ def t1_07_03_table_inline_edit_and_list_view_parity(ctx: E2EContext) -> None:
                 lambda r: f"/api/v1/databases/{db_id}/items/{task['id']}" in r.url and r.request.method == "PATCH" and r.status == 200,
                 timeout=DEFAULT_TIMEOUT_MS,
             ):
-                page.get_by_label(f"Đổi trạng thái cho {task['title']}").select_option("review")
+                select_property_option(page, f"Đổi trạng thái cho {task['title']}", "In Review")
 
         with page.expect_response(
             lambda r: f"/api/v1/databases/{db_id}/items/{task['id']}" in r.url and r.request.method == "PATCH" and r.status == 200,
             timeout=DEFAULT_TIMEOUT_MS,
         ):
-            page.get_by_label(f"Đổi ưu tiên cho {task['title']}").select_option("urgent")
+            select_property_option(page, f"Đổi ưu tiên cho {task['title']}", "Urgent")
 
         page.reload(wait_until="networkidle")
         page.get_by_role("tab", name="Bảng chi tiết").click()
-        assert page.get_by_label(f"Đổi trạng thái cho {task['title']}").input_value() == "review"
-        assert page.get_by_label(f"Đổi ưu tiên cho {task['title']}").input_value() == "urgent"
+        status_cell = page.get_by_label(f"Đổi trạng thái cho {task['title']}")
+        priority_cell = page.get_by_label(f"Đổi ưu tiên cho {task['title']}")
+        assert status_cell.get_attribute("data-value") == "review"
+        assert "In Review" in status_cell.inner_text()
+        assert priority_cell.get_attribute("data-value") == "urgent"
+        assert "Urgent" in priority_cell.inner_text()
 
         page.get_by_role("tab", name="Danh sách").click()
         list_row = page.locator("button", has_text=task["title"])
@@ -876,17 +896,17 @@ def t1_07_04_filter_and_sort_controls(ctx: E2EContext) -> None:
         page.goto(f"{ctx.web_url}/databases/{db_id}", wait_until="networkidle")
         page.get_by_role("tab", name="Bảng chi tiết").click()
 
-        page.get_by_label("Lọc theo trạng thái").select_option("todo")
-        page.get_by_label("Lọc theo độ ưu tiên").select_option("high")
-        page.get_by_label("Lọc theo người phụ trách").select_option(admin_id)
+        add_database_filter_rule(page, "status", "todo")
+        add_database_filter_rule(page, "priority", "high")
+        add_database_filter_rule(page, "assignee", admin_id)
         page.get_by_text(t_alpha["title"]).wait_for(timeout=DEFAULT_TIMEOUT_MS)
         page.get_by_text(t_beta["title"]).wait_for(state="detached", timeout=DEFAULT_TIMEOUT_MS)
         assert page.get_by_text(t_beta["title"]).count() == 0
 
-        page.get_by_role("button", name="Xóa lọc").click()
+        clear_database_filters(page)
         page.get_by_text(t_beta["title"]).wait_for(timeout=DEFAULT_TIMEOUT_MS)
 
-        page.get_by_label("Sắp xếp").select_option("title")
+        set_database_sort(page, "title", "asc")
         first_row = page.locator("tbody tr").first
         first_row.get_by_text(t_alpha["title"]).wait_for(timeout=DEFAULT_TIMEOUT_MS)
     finally:
@@ -936,7 +956,7 @@ def t1_07_05_custom_property_view_crud_and_side_peek_full_edit(ctx: E2EContext) 
             lambda r: f"/api/v1/databases/{db_id}/items/{task['id']}" in r.url and r.request.method == "PATCH" and r.status == 200,
             timeout=DEFAULT_TIMEOUT_MS,
         ):
-            drawer.get_by_label("Hạn hoàn thành").fill("2026-12-15")
+            fill_property_date(drawer, "Hạn hoàn thành", "2026-12-15")
         drawer.get_by_text(Selectors.PAGE_SAVE_DONE).wait_for(timeout=DEFAULT_TIMEOUT_MS)
         drawer.get_by_role("link", name=Selectors.SIDE_PEEK_OPEN_FULL).click()
         page.wait_for_url(f"**/pages/{task['pageId']}", timeout=DEFAULT_TIMEOUT_MS)
@@ -1427,7 +1447,8 @@ def t1_11_02_all_nine_block_types_via_slash_and_toolbar(ctx: E2EContext) -> None
         page.locator(Selectors.SLASH_LISTBOX).wait_for(timeout=DEFAULT_TIMEOUT_MS)
         page.get_by_role("option", name="Divider").click()
 
-        # Exercise formatting toolbar button (Bold) and verify persistence
+        # Exercise toggleable compact formatting toolbar button (Bold) and verify persistence
+        page.get_by_role("button", name="Hiện thanh định dạng").click()
         with page.expect_response(
             lambda r: f"/api/v1/pages/{ep_page['id']}" in r.url
             and r.request.method == "PATCH"
@@ -1470,7 +1491,9 @@ def t1_11_03_link_popover_and_safe_url_insertion(ctx: E2EContext) -> None:
         pm.click()
         page.keyboard.type("DocsLink")
         page.keyboard.press("Control+a")
-        page.get_by_role("toolbar", name="Thanh định dạng văn bản").get_by_label("Chèn liên kết").click()
+        bubble = page.get_by_role("toolbar", name="Thanh định dạng nổi")
+        bubble.wait_for(timeout=DEFAULT_TIMEOUT_MS)
+        bubble.get_by_label("Chèn liên kết").click()
         page.get_by_placeholder("https://...").fill("https://teamdesk.local/docs")
         page.get_by_role("button", name="Áp dụng").click()
 

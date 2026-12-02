@@ -1285,7 +1285,7 @@ node scripts/agent_push_task.mjs \\
           role="dialog"
           aria-modal="true"
           aria-label="Đặt lại mật khẩu thành viên"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#2f2d28]/35 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[var(--color-backdrop)] p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) {
               setResetTargetMember(null);

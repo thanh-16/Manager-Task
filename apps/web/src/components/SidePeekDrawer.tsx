@@ -1,25 +1,25 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Activity,
   AlertTriangle,
-  Calendar,
   Check,
+  ChevronDown,
+  ChevronUp,
   ExternalLink,
-  Flag,
-  Layers,
   LayoutTemplate,
   Loader2,
   Lock,
+  Maximize2,
+  MessageSquare,
+  PanelRight,
   RefreshCw,
   Trash2,
   Unlock,
-  User,
   X
 } from 'lucide-react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
-  extractDateOnlyInput,
-  normalizeDateOnlyToIso,
   tipTapDocToMarkdown,
   type CustomPropertyValue,
   type CustomValuesMap,
@@ -36,10 +36,21 @@ import {
   type PageDetailDto,
   type SelectOptionDto
 } from '../lib/api';
-import { useWorkspaceStore, type PresenceUser } from '../store/useWorkspaceStore';
+import {
+  SIDE_PEEK_WIDTH_DEFAULT,
+  SIDE_PEEK_WIDTH_MAX,
+  SIDE_PEEK_WIDTH_MIN,
+  clampSidePeekWidth,
+  useWorkspaceStore,
+  type PresenceUser,
+  type SidePeekMode
+} from '../store/useWorkspaceStore';
+import { ActivityLogPanel } from './ActivityLogPanel';
 import { getInitials } from './Badge';
 import { BlockEditor } from './BlockEditor';
 import { CommentThread } from './CommentThread';
+import { PropertiesList } from './PropertiesList';
+import { isSafeHttpUrl } from './PropertyPickers';
 import { SaveAsTemplateModal } from './TemplateGalleryModal';
 
 const EMPTY_PRESENCE: PresenceUser[] = [];
@@ -54,6 +65,12 @@ interface SidePeekDrawerProps {
   properties?: DatabasePropertyDto[];
   canWrite: boolean;
   onClose: () => void;
+  orderedItemIds?: string[];
+  prevItemId?: string | null;
+  nextItemId?: string | null;
+  onSelectItem?: (nextItemId: string) => void;
+  onAddProperty?: () => void;
+  externalModalOpen?: boolean;
 }
 
 type ItemPatchPayload = Omit<UpdateDatabaseItemRequest, 'rowVersion'>;
@@ -90,10 +107,18 @@ export function SidePeekDrawer({
   members,
   properties = EMPTY_PROPERTIES,
   canWrite,
-  onClose
+  onClose,
+  orderedItemIds,
+  prevItemId,
+  nextItemId,
+  onSelectItem,
+  onAddProperty,
+  externalModalOpen = false
 }: SidePeekDrawerProps) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const highlightedCommentId = searchParams.get('comment');
 
   const [title, setTitle] = useState('');
   const [itemRowVersion, setItemRowVersion] = useState(1);
@@ -107,14 +132,34 @@ export function SidePeekDrawer({
   const [confirmDeleteTask, setConfirmDeleteTask] = useState(false);
   const [saveTemplateOpen, setSaveTemplateOpen] = useState(false);
   const [templateSavedNotice, setTemplateSavedNotice] = useState<string | null>(null);
-  const [dateError, setDateError] = useState<string | null>(null);
   const [openingFullPage, setOpeningFullPage] = useState(false);
+  const [isSwitchingItem, setIsSwitchingItem] = useState(false);
+  const [propertyPopoverOpen, setPropertyPopoverOpen] = useState(false);
   const [customDrafts, setCustomDrafts] = useState<Record<string, string>>({});
+  const [activeFooterTab, setActiveFooterTab] = useState<'comments' | 'activity'>('comments');
+
+  const [isMobile, setIsMobile] = useState<boolean>(() => {
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return window.matchMedia('(max-width: 767px)').matches;
+    }
+    return false;
+  });
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280
+  );
 
   const setSidePeekPageId = useWorkspaceStore((s) => s.setSidePeekPageId);
+  const sidePeekMode = useWorkspaceStore((s) => s.sidePeekMode);
+  const sidePeekWidth = useWorkspaceStore((s) => s.sidePeekWidth);
+  const setSidePeekMode = useWorkspaceStore((s) => s.setSidePeekMode);
+  const setSidePeekWidth = useWorkspaceStore((s) => s.setSidePeekWidth);
+  const effectivePeekMode: SidePeekMode = isMobile ? 'side' : sidePeekMode;
+
   const drawerPanelRef = useRef<HTMLDivElement | null>(null);
   const confirmDeleteRef = useRef<HTMLDivElement | null>(null);
   const lastFailedDirectPatchRef = useRef<ItemPatchPayload | null>(null);
+  const isSwitchingItemRef = useRef(false);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
 
   const mountedRef = useRef(true);
   const activeDatabaseIdRef = useRef(databaseId);
@@ -149,7 +194,7 @@ export function SidePeekDrawer({
   const isConflictRef = useRef(false);
   isConflictRef.current = isConflict;
   const isDeletingRef = useRef(false);
-  const isReadOnlyRef = useRef(false);
+  const isReadOnlyByItemRef = useRef<Map<string, boolean>>(new Map());
 
   const patchQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const inFlightTitlePromiseRef = useRef<Promise<unknown> | null>(null);
@@ -162,16 +207,54 @@ export function SidePeekDrawer({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
     };
   }, []);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleResize = () => {
+      setViewportWidth(window.innerWidth);
+      if (typeof window.matchMedia === 'function') {
+        setIsMobile(window.matchMedia('(max-width: 767px)').matches);
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    let mql: MediaQueryList | null = null;
+    const handleMediaChange = (e: MediaQueryListEvent) => setIsMobile(e.matches);
+    if (typeof window.matchMedia === 'function') {
+      mql = window.matchMedia('(max-width: 767px)');
+      setIsMobile(mql.matches);
+      if (typeof mql.addEventListener === 'function') {
+        mql.addEventListener('change', handleMediaChange);
+      }
+    }
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      if (mql && typeof mql.removeEventListener === 'function') {
+        mql.removeEventListener('change', handleMediaChange);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (effectivePeekMode !== 'side' || isMobile) {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    }
+  }, [effectivePeekMode, isMobile]);
+
+  useEffect(() => {
+    resizeCleanupRef.current?.();
+    resizeCleanupRef.current = null;
     isDeletingRef.current = false;
     setIsDeleting(false);
     setConfirmDeleteTask(false);
     setSaveTemplateOpen(false);
     setTemplateSavedNotice(null);
-    setDateError(null);
+    setPropertyPopoverOpen(false);
+    setActiveFooterTab('comments');
     lastFailedDirectPatchRef.current = null;
     isConflictRef.current = false;
     setIsConflict(false);
@@ -194,7 +277,9 @@ export function SidePeekDrawer({
   const item = itemQuery.data?.item;
   itemPageIdRef.current = item?.pageId ?? null;
   const isReadOnly = !canWrite || Boolean(item?.isLocked);
-  isReadOnlyRef.current = isReadOnly;
+  if (item) {
+    isReadOnlyByItemRef.current.set(item.id, isReadOnly);
+  }
 
   const presenceUsers = useWorkspaceStore((s) =>
     item?.pageId ? (s.presenceByRoom[`page:${item.pageId}`] ?? EMPTY_PRESENCE) : EMPTY_PRESENCE
@@ -208,10 +293,14 @@ export function SidePeekDrawer({
   }, [item?.pageId, setSidePeekPageId]);
 
   useFocusTrap(drawerPanelRef, {
-    isOpen: true,
+    isOpen: (effectivePeekMode === 'center' || isMobile) && !externalModalOpen,
     autoFocus: false,
     ignoreEscapeWhen: () =>
-      confirmDeleteTask || saveTemplateOpen || useWorkspaceStore.getState().commandPaletteOpen
+      externalModalOpen ||
+      confirmDeleteTask ||
+      saveTemplateOpen ||
+      propertyPopoverOpen ||
+      useWorkspaceStore.getState().commandPaletteOpen
   });
 
   useFocusTrap(confirmDeleteRef, {
@@ -422,6 +511,11 @@ export function SidePeekDrawer({
           }
         } catch (err) {
           const conflict = err instanceof ApiClientError && err.status === 409;
+          if (conflict && isStillActiveItem() && patch.customValues) {
+            for (const key of Object.keys(patch.customValues)) {
+              dirtyCustomKeysRef.current.add(key);
+            }
+          }
           if (!conflict && isStillActiveItem()) {
             if (
               patch.title !== undefined &&
@@ -478,6 +572,7 @@ export function SidePeekDrawer({
         }
         void queryClient.invalidateQueries({ queryKey: ['database', targetDatabaseId] });
         void queryClient.invalidateQueries({ queryKey: ['database-item', targetDatabaseId, targetItemId] });
+        void queryClient.invalidateQueries({ queryKey: ['activity'] });
         const targetPageId = res.item.pageId ?? (isStillActiveItem() ? itemPageIdRef.current : null);
         if (targetPageId) {
           void queryClient.invalidateQueries({ queryKey: ['page', targetPageId] });
@@ -517,20 +612,24 @@ export function SidePeekDrawer({
     [databaseId, itemId, queryClient]
   );
 
-  const patchPropertyMutation = useMutation({
-    mutationFn: (patch: ItemPatchPayload) => enqueueItemPatch(patch),
-    onError: (err) => {
-      const errTargetItemId = (err as { __targetItemId?: string })?.__targetItemId;
-      if (!mountedRef.current || (errTargetItemId && activeItemIdRef.current !== errTargetItemId)) {
-        return;
-      }
-      const conflict = err instanceof ApiClientError && err.status === 409;
-      isConflictRef.current = conflict;
-      setSaveState('error');
-      setIsConflict(conflict);
-      setErrorMsg(err instanceof ApiClientError ? err.message : 'Cập nhật thuộc tính thất bại.');
-    }
-  });
+  const triggerItemPatch = useCallback(
+    (patch: ItemPatchPayload) => {
+      const queued = enqueueItemPatch(patch);
+      void queued.catch((err) => {
+        const errTargetItemId = (err as { __targetItemId?: string })?.__targetItemId;
+        if (!mountedRef.current || (errTargetItemId && activeItemIdRef.current !== errTargetItemId)) {
+          return;
+        }
+        const conflict = err instanceof ApiClientError && err.status === 409;
+        isConflictRef.current = conflict;
+        setSaveState('error');
+        setIsConflict(conflict);
+        setErrorMsg(err instanceof ApiClientError ? err.message : 'Cập nhật thuộc tính thất bại.');
+      });
+      return queued;
+    },
+    [enqueueItemPatch]
+  );
 
   const saveBody = useCallback(
     (pageId: string, doc: TipTapDoc, keepalive = false): Promise<boolean> => {
@@ -609,6 +708,7 @@ export function SidePeekDrawer({
           void queryClient.invalidateQueries({ queryKey: ['database', targetDatabaseId] });
           void queryClient.invalidateQueries({ queryKey: ['database-item', targetDatabaseId, targetItemId] });
           void queryClient.invalidateQueries({ queryKey: ['page', pageId] });
+          void queryClient.invalidateQueries({ queryKey: ['activity'] });
           return true;
         } catch (err) {
           const conflict = err instanceof ApiClientError && err.status === 409;
@@ -655,7 +755,9 @@ export function SidePeekDrawer({
         window.clearTimeout(bodyTimerRef.current);
         bodyTimerRef.current = null;
       }
-      if (isReadOnlyRef.current || isDeletingRef.current) {
+      const targetItemId = itemId;
+      const isTargetReadOnly = !canWrite || (isReadOnlyByItemRef.current.get(targetItemId) ?? false);
+      if (isTargetReadOnly || isDeletingRef.current) {
         pendingTitleRef.current = null;
         pendingBodyRef.current = null;
         dirtyCustomKeysRef.current.clear();
@@ -666,7 +768,6 @@ export function SidePeekDrawer({
         return false;
       }
 
-      const targetItemId = itemId;
       const inFlightBefore = [...pendingSavePromisesRef.current];
 
       const capturedTitleEpoch = titleEditEpochRef.current;
@@ -681,7 +782,9 @@ export function SidePeekDrawer({
         capturedCustomEpochs.set(key, customKeyEditEpochRef.current.get(key) ?? 0);
       }
       pendingCustomValuesRef.current = {};
-      dirtyCustomKeysRef.current.clear();
+      if (inFlightItemPatchCountRef.current === 0 && !nextCustomValues) {
+        dirtyCustomKeysRef.current.clear();
+      }
 
       const itemPatch: ItemPatchPayload = {};
       if (nextTitle && nextTitle.trim()) {
@@ -755,7 +858,7 @@ export function SidePeekDrawer({
       await Promise.all([patchQueueRef.current, bodySaveQueueRef.current]);
       return !isConflictRef.current && results.every(Boolean);
     },
-    [enqueueItemPatch, itemId, saveBody]
+    [canWrite, enqueueItemPatch, itemId, saveBody]
   );
 
   const handleClose = useCallback(() => {
@@ -764,7 +867,8 @@ export function SidePeekDrawer({
   }, [flushSaves]);
 
   const handleRetrySave = useCallback(async () => {
-    if (isReadOnlyRef.current || isDeletingRef.current || isConflictRef.current) return;
+    const isCurrentReadOnly = !canWrite || (isReadOnlyByItemRef.current.get(itemId) ?? false);
+    if (isCurrentReadOnly || isDeletingRef.current || isConflictRef.current) return;
     const directPatch = lastFailedDirectPatchRef.current;
     lastFailedDirectPatchRef.current = null;
     if (directPatch) {
@@ -785,11 +889,19 @@ export function SidePeekDrawer({
       }
     }
     await flushSaves(false);
-  }, [enqueueItemPatch, flushSaves]);
+  }, [canWrite, enqueueItemPatch, flushSaves, itemId]);
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape' && !e.defaultPrevented && !confirmDeleteTask && !saveTemplateOpen) {
+      if (
+        e.key === 'Escape' &&
+        !e.defaultPrevented &&
+        !externalModalOpen &&
+        !confirmDeleteTask &&
+        !saveTemplateOpen &&
+        !propertyPopoverOpen &&
+        !useWorkspaceStore.getState().commandPaletteOpen
+      ) {
         handleClose();
       }
     }
@@ -807,7 +919,8 @@ export function SidePeekDrawer({
         Object.keys(pendingCustomValuesRef.current).length > 0 ||
         lastFailedDirectPatchRef.current !== null;
       void flushSaves(true);
-      if (hasUnsaved && !isReadOnlyRef.current && !isDeletingRef.current) {
+      const isCurrentReadOnly = !canWrite || (isReadOnlyByItemRef.current.get(itemId) ?? false);
+      if (hasUnsaved && !isCurrentReadOnly && !isDeletingRef.current) {
         e.preventDefault();
         e.returnValue = '';
       }
@@ -818,7 +931,7 @@ export function SidePeekDrawer({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('beforeunload', onBeforeUnload);
     };
-  }, [handleClose, flushSaves, confirmDeleteTask, saveTemplateOpen]);
+  }, [canWrite, handleClose, flushSaves, itemId, externalModalOpen, confirmDeleteTask, saveTemplateOpen, propertyPopoverOpen]);
 
   useEffect(() => {
     return () => {
@@ -872,6 +985,7 @@ export function SidePeekDrawer({
       setErrorMsg(null);
       void queryClient.invalidateQueries({ queryKey: ['database', databaseId] });
       void queryClient.invalidateQueries({ queryKey: ['database-item', databaseId, itemId] });
+      void queryClient.invalidateQueries({ queryKey: ['activity'] });
     },
     onError: (err) => {
       setErrorMsg(err instanceof ApiClientError ? err.message : 'Không thể thay đổi trạng thái khóa.');
@@ -906,12 +1020,42 @@ export function SidePeekDrawer({
       await queryClient.cancelQueries({ queryKey: ['database-item', databaseId, itemId] });
     },
     onSuccess: () => {
+      const backingPageId = itemPageIdRef.current ?? itemQuery.data?.item.pageId ?? null;
+      const deletedTitle = title || itemQuery.data?.item.title || 'Công việc';
+      const currentSession = useWorkspaceStore.getState().session;
+      const workspaceId = currentSession?.workspace.id;
+      const userId = currentSession?.user.id;
+      if (workspaceId && userId && backingPageId) {
+        useWorkspaceStore.getState().removeRecent(workspaceId, 'page', backingPageId, userId);
+      }
       onCloseRef.current();
       queryClient.removeQueries({ queryKey: ['database-item', databaseId, itemId] });
       void queryClient.invalidateQueries({ queryKey: ['database', databaseId] });
       void queryClient.invalidateQueries({ queryKey: ['space-tree'] });
       void queryClient.invalidateQueries({ queryKey: ['trash'] });
       void queryClient.invalidateQueries({ queryKey: ['search'] });
+      void queryClient.invalidateQueries({ queryKey: ['favorites'] });
+      if (backingPageId) {
+        useWorkspaceStore.getState().pushToast({
+          message: `Đã chuyển "${deletedTitle}" vào thùng rác`,
+          variant: 'info',
+          action: {
+            label: 'Hoàn tác',
+            onClick: async () => {
+              await api.restorePage(backingPageId);
+              void queryClient.invalidateQueries({ queryKey: ['database', databaseId] });
+              void queryClient.invalidateQueries({ queryKey: ['space-tree'] });
+              void queryClient.invalidateQueries({ queryKey: ['trash'] });
+              void queryClient.invalidateQueries({ queryKey: ['search'] });
+              void queryClient.invalidateQueries({ queryKey: ['favorites'] });
+              useWorkspaceStore.getState().pushToast({
+                message: `Đã khôi phục "${deletedTitle}"`,
+                variant: 'success'
+              });
+            }
+          }
+        });
+      }
     },
     onError: (err) => {
       isDeletingRef.current = false;
@@ -921,80 +1065,250 @@ export function SidePeekDrawer({
   });
 
   function commitCustomValue(prop: DatabasePropertyDto, nextVal: CustomPropertyValue) {
+    delete pendingCustomValuesRef.current[prop.key];
     customKeyEditEpochRef.current.set(
       prop.key,
       (customKeyEditEpochRef.current.get(prop.key) ?? 0) + 1
     );
-    patchPropertyMutation.mutate({
+    triggerItemPatch({
       customValues: {
         [prop.key]: nextVal
       }
     });
   }
 
-  return (
+  const { resolvedPrevItemId, resolvedNextItemId } = useMemo(() => {
+    if (orderedItemIds && orderedItemIds.length > 0) {
+      const idx = orderedItemIds.indexOf(itemId);
+      return {
+        resolvedPrevItemId: idx > 0 ? orderedItemIds[idx - 1]! : null,
+        resolvedNextItemId: idx >= 0 && idx < orderedItemIds.length - 1 ? orderedItemIds[idx + 1]! : null
+      };
+    }
+    return {
+      resolvedPrevItemId: prevItemId ?? null,
+      resolvedNextItemId: nextItemId ?? null
+    };
+  }, [orderedItemIds, itemId, prevItemId, nextItemId]);
+
+  const handleNavigateAdjacent = useCallback(
+    async (targetItemId: string | null) => {
+      if (!targetItemId || !onSelectItem || isSwitchingItemRef.current) return;
+      isSwitchingItemRef.current = true;
+      if (mountedRef.current) setIsSwitchingItem(true);
+      let flushedOk = false;
+      try {
+        flushedOk = await flushSaves(false);
+      } finally {
+        isSwitchingItemRef.current = false;
+        if (mountedRef.current) setIsSwitchingItem(false);
+      }
+      if (flushedOk && mountedRef.current) {
+        onSelectItem(targetItemId);
+      }
+    },
+    [flushSaves, onSelectItem]
+  );
+
+  const maxViewportWidth = Math.max(
+    SIDE_PEEK_WIDTH_MIN,
+    Math.min(SIDE_PEEK_WIDTH_MAX, viewportWidth - 48)
+  );
+  const effectiveWidth = Math.min(sidePeekWidth, maxViewportWidth);
+
+  const handleResizeMouseDown = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (e.button !== 0 || effectivePeekMode !== 'side' || isMobile) return;
+      e.preventDefault();
+      resizeCleanupRef.current?.();
+      const startX = e.clientX;
+      const startWidth = effectiveWidth;
+      const prevCursor = document.body.style.cursor;
+      const prevUserSelect = document.body.style.userSelect;
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+
+      const handleMouseMove = (ev: MouseEvent) => {
+        const currentMax = Math.max(
+          SIDE_PEEK_WIDTH_MIN,
+          Math.min(SIDE_PEEK_WIDTH_MAX, window.innerWidth - 48)
+        );
+        const rawNext = startWidth + (startX - ev.clientX);
+        const clamped = clampSidePeekWidth(Math.min(currentMax, rawNext));
+        setSidePeekWidth(clamped);
+      };
+
+      const cleanup = () => {
+        window.removeEventListener('mousemove', handleMouseMove);
+        window.removeEventListener('mouseup', cleanup);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevUserSelect;
+        if (resizeCleanupRef.current === cleanup) {
+          resizeCleanupRef.current = null;
+        }
+      };
+
+      resizeCleanupRef.current = cleanup;
+      window.addEventListener('mousemove', handleMouseMove);
+      window.addEventListener('mouseup', cleanup);
+    },
+    [effectivePeekMode, effectiveWidth, isMobile, setSidePeekWidth]
+  );
+
+  const handleResizeKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setSidePeekWidth(Math.min(maxViewportWidth, effectiveWidth + 20));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setSidePeekWidth(effectiveWidth - 20);
+      }
+    },
+    [effectiveWidth, maxViewportWidth, setSidePeekWidth]
+  );
+
+  const panelContent = (
     <div
+      ref={drawerPanelRef}
       role="dialog"
-      aria-modal="true"
       aria-label="Chi tiết công việc"
-      className="fixed inset-0 z-50 flex justify-end bg-[#2f2d28]/35"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) handleClose();
-      }}
+      aria-modal={effectivePeekMode === 'center' || isMobile ? 'true' : undefined}
+      style={effectivePeekMode === 'side' && !isMobile ? { width: `${effectiveWidth}px` } : undefined}
+      className={
+        effectivePeekMode === 'side'
+          ? 'fixed inset-y-0 right-0 z-50 md:z-40 flex h-full w-full max-w-full flex-col bg-bg shadow-2xl border-l border-line'
+          : 'relative flex h-full max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-line bg-bg shadow-2xl'
+      }
     >
-      <div
-        ref={drawerPanelRef}
-        className="flex h-full w-full max-w-2xl flex-col bg-bg shadow-2xl border-l border-line"
-      >
-        {/* Drawer Header */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            {item && (
-              <Link
-                to={`/pages/${item.pageId}`}
-                aria-disabled={openingFullPage || undefined}
-                onClick={async (e) => {
-                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-                  e.preventDefault();
-                  if (isOpeningFullPageRef.current) return;
-                  isOpeningFullPageRef.current = true;
-                  if (mountedRef.current) setOpeningFullPage(true);
-                  const targetPageId = item.pageId;
-                  let flushedOk = false;
-                  try {
-                    flushedOk = await flushSaves(false);
-                    if (flushedOk) {
-                      await queryClient.invalidateQueries({ queryKey: ['page', targetPageId] });
-                    }
-                  } finally {
-                    isOpeningFullPageRef.current = false;
-                    if (mountedRef.current) setOpeningFullPage(false);
-                  }
-                  if (flushedOk && mountedRef.current) {
-                    navigate(`/pages/${targetPageId}`);
-                  }
-                }}
-                className="inline-flex min-h-[36px] sm:min-h-0 shrink-0 items-center gap-1 rounded-md border border-line bg-surface px-2.5 py-1.5 sm:py-1 text-xs font-medium text-ink hover:border-accent hover:text-accent"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                <span>Mở toàn trang</span>
-              </Link>
-            )}
-            <span className="inline-flex shrink-0 items-center gap-1 text-xs text-muted" aria-live="polite">
-              {saveState === 'saving' && (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
-                  <span>Đang lưu...</span>
-                </>
-              )}
-              {saveState === 'saved' && (
-                <>
-                  <Check className="h-3.5 w-3.5 text-success" />
-                  <span className="text-success">Đã lưu</span>
-                </>
-              )}
-            </span>
+      {/* Desktop Left-Edge Resize Handle (Side mode only) */}
+      {effectivePeekMode === 'side' && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Thay đổi độ rộng bảng chi tiết"
+          aria-valuemin={SIDE_PEEK_WIDTH_MIN}
+          aria-valuemax={maxViewportWidth}
+          aria-valuenow={effectiveWidth}
+          tabIndex={0}
+          onMouseDown={handleResizeMouseDown}
+          onDoubleClick={() => setSidePeekWidth(SIDE_PEEK_WIDTH_DEFAULT)}
+          onKeyDown={handleResizeKeyDown}
+          className="hidden md:block absolute inset-y-0 left-0 z-20 w-1.5 -translate-x-1/2 cursor-col-resize transition-colors hover:bg-accent/50 active:bg-accent focus:bg-accent/60 focus:outline-none"
+        />
+      )}
+
+      {/* Drawer Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
+          {/* Desktop Peek Mode Switcher (Side / Center) */}
+          <div
+            role="group"
+            aria-label="Chế độ xem bảng chi tiết"
+            className="hidden md:inline-flex shrink-0 items-center rounded-md border border-line bg-surface p-0.5"
+          >
+            <button
+              type="button"
+              aria-label="Xem dạng bảng bên"
+              title="Xem dạng bảng bên"
+              aria-pressed={sidePeekMode === 'side'}
+              onClick={() => setSidePeekMode('side')}
+              className={`inline-flex h-6 w-6 items-center justify-center rounded transition-colors ${
+                sidePeekMode === 'side'
+                  ? 'bg-bg text-ink shadow-xs'
+                  : 'text-muted hover:text-ink'
+              }`}
+            >
+              <PanelRight className="h-3.5 w-3.5" strokeWidth={1.6} />
+            </button>
+            <button
+              type="button"
+              aria-label="Xem dạng cửa sổ giữa"
+              title="Xem dạng cửa sổ giữa"
+              aria-pressed={sidePeekMode === 'center'}
+              onClick={() => setSidePeekMode('center')}
+              className={`inline-flex h-6 w-6 items-center justify-center rounded transition-colors ${
+                sidePeekMode === 'center'
+                  ? 'bg-bg text-ink shadow-xs'
+                  : 'text-muted hover:text-ink'
+              }`}
+            >
+              <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.6} />
+            </button>
           </div>
+
+          {item && (
+            <Link
+              to={`/pages/${item.pageId}`}
+              aria-disabled={openingFullPage || undefined}
+              onClick={async (e) => {
+                if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                e.preventDefault();
+                if (isOpeningFullPageRef.current) return;
+                isOpeningFullPageRef.current = true;
+                if (mountedRef.current) setOpeningFullPage(true);
+                const targetPageId = item.pageId;
+                let flushedOk = false;
+                try {
+                  flushedOk = await flushSaves(false);
+                  if (flushedOk) {
+                    await queryClient.invalidateQueries({ queryKey: ['page', targetPageId] });
+                  }
+                } finally {
+                  isOpeningFullPageRef.current = false;
+                  if (mountedRef.current) setOpeningFullPage(false);
+                }
+                if (flushedOk && mountedRef.current) {
+                  navigate(`/pages/${targetPageId}`);
+                }
+              }}
+              className="inline-flex min-h-[36px] sm:min-h-0 shrink-0 items-center gap-1 rounded-md border border-line bg-surface px-2.5 py-1.5 sm:py-1 text-xs font-medium text-ink hover:border-accent hover:text-accent"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              <span>Mở toàn trang</span>
+            </Link>
+          )}
+
+          {onSelectItem && (
+            <div className="inline-flex shrink-0 items-center gap-0.5">
+              <button
+                type="button"
+                aria-label="Công việc trước"
+                title="Công việc trước"
+                disabled={!resolvedPrevItemId || isSwitchingItem}
+                onClick={() => void handleNavigateAdjacent(resolvedPrevItemId)}
+                className="inline-flex h-9 w-9 sm:h-7 sm:w-7 items-center justify-center rounded-md border border-line bg-bg text-muted transition-colors hover:bg-surface-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <ChevronUp className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Công việc tiếp theo"
+                title="Công việc tiếp theo"
+                disabled={!resolvedNextItemId || isSwitchingItem}
+                onClick={() => void handleNavigateAdjacent(resolvedNextItemId)}
+                className="inline-flex h-9 w-9 sm:h-7 sm:w-7 items-center justify-center rounded-md border border-line bg-bg text-muted transition-colors hover:bg-surface-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <ChevronDown className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          <span className="inline-flex shrink-0 items-center gap-1 text-xs text-muted" aria-live="polite">
+            {saveState === 'saving' && (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                <span>Đang lưu...</span>
+              </>
+            )}
+            {saveState === 'saved' && (
+              <>
+                <Check className="h-3.5 w-3.5 text-success" />
+                <span className="text-success">Đã lưu</span>
+              </>
+            )}
+          </span>
+        </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
             {presenceUsers.length > 0 && (
@@ -1149,327 +1463,70 @@ export function SidePeekDrawer({
                   titleTimerRef.current = window.setTimeout(() => {
                     titleTimerRef.current = null;
                     pendingTitleRef.current = null;
-                    if (val.trim()) patchPropertyMutation.mutate({ title: val.trim() });
+                    if (val.trim()) triggerItemPatch({ title: val.trim() });
                   }, 500);
                 }}
                 className="w-full min-w-0 resize-none overflow-hidden bg-transparent text-2xl font-bold leading-snug tracking-tight text-ink focus:outline-none break-words"
               />
 
-              {/* Notion-style Property Grid */}
-              <div className="grid grid-cols-1 gap-3 rounded-xl border border-line bg-surface p-4 text-sm sm:grid-cols-2">
-                <label className="flex min-w-0 flex-col gap-1">
-                  <span className="flex items-center gap-1.5 text-xs font-medium text-muted">
-                    <Layers className="h-3.5 w-3.5" />
-                    Trạng thái
-                  </span>
-                  <select
-                    aria-label="Trạng thái"
-                    disabled={isReadOnly}
-                    value={item.statusKey}
-                    onChange={(e) => patchPropertyMutation.mutate({ statusKey: e.target.value })}
-                    className="w-full min-w-0 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-sm text-ink focus:border-accent focus:outline-none disabled:opacity-60"
-                  >
-                    {statusOptions.map((opt) => (
-                      <option key={opt.key} value={opt.key}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="flex min-w-0 flex-col gap-1">
-                  <span className="flex items-center gap-1.5 text-xs font-medium text-muted">
-                    <Flag className="h-3.5 w-3.5" />
-                    Độ ưu tiên
-                  </span>
-                  <select
-                    aria-label="Độ ưu tiên"
-                    disabled={isReadOnly}
-                    value={item.priorityKey}
-                    onChange={(e) => patchPropertyMutation.mutate({ priorityKey: e.target.value })}
-                    className="w-full min-w-0 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-sm text-ink focus:border-accent focus:outline-none disabled:opacity-60"
-                  >
-                    {priorityOptions.map((opt) => (
-                      <option key={opt.key} value={opt.key}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="flex min-w-0 flex-col gap-1">
-                  <span className="flex items-center gap-1.5 text-xs font-medium text-muted">
-                    <User className="h-3.5 w-3.5" />
-                    Người phụ trách
-                  </span>
-                  <select
-                    aria-label="Người phụ trách"
-                    disabled={isReadOnly}
-                    value={item.assigneeId || ''}
-                    onChange={(e) =>
-                      patchPropertyMutation.mutate({ assigneeId: e.target.value ? e.target.value : null })
-                    }
-                    className="w-full min-w-0 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-sm text-ink focus:border-accent focus:outline-none disabled:opacity-60"
-                  >
-                    <option value="">Chưa gán</option>
-                    {members.map((m) => (
-                      <option key={m.userId} value={m.userId}>
-                        {m.displayName}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="flex min-w-0 flex-col gap-1">
-                  <span className="flex items-center gap-1.5 text-xs font-medium text-muted">
-                    <Calendar className="h-3.5 w-3.5" strokeWidth={1.6} />
-                    Ngày bắt đầu
-                  </span>
-                  <input
-                    type="date"
-                    aria-label="Ngày bắt đầu"
-                    disabled={isReadOnly}
-                    value={extractDateOnlyInput(item.startDate)}
-                    onChange={(e) => {
-                      const nextStart = normalizeDateOnlyToIso(e.target.value);
-                      if (nextStart && item.dueDate && Date.parse(nextStart) > Date.parse(item.dueDate)) {
-                        setDateError('Ngày bắt đầu không thể sau hạn hoàn thành.');
-                        return;
-                      }
-                      setDateError(null);
-                      patchPropertyMutation.mutate({ startDate: nextStart });
-                    }}
-                    className="w-full min-w-0 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-sm text-ink tabular-nums focus:border-accent focus:outline-none disabled:opacity-60"
-                  />
-                </label>
-
-                <label className="flex min-w-0 flex-col gap-1">
-                  <span className="flex items-center gap-1.5 text-xs font-medium text-muted">
-                    <Calendar className="h-3.5 w-3.5" strokeWidth={1.6} />
-                    Hạn hoàn thành
-                  </span>
-                  <input
-                    type="date"
-                    aria-label="Hạn hoàn thành"
-                    disabled={isReadOnly}
-                    value={extractDateOnlyInput(item.dueDate)}
-                    onChange={(e) => {
-                      const nextDue = normalizeDateOnlyToIso(e.target.value);
-                      if (nextDue && item.startDate && Date.parse(item.startDate) > Date.parse(nextDue)) {
-                        setDateError('Hạn hoàn thành phải từ ngày bắt đầu trở đi.');
-                        return;
-                      }
-                      setDateError(null);
-                      patchPropertyMutation.mutate({ dueDate: nextDue });
-                    }}
-                    className="w-full min-w-0 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-sm text-ink tabular-nums focus:border-accent focus:outline-none disabled:opacity-60"
-                  />
-                </label>
-
-                {dateError && (
-                  <p role="alert" className="text-xs font-medium text-danger sm:col-span-2">
-                    {dateError}
-                  </p>
-                )}
-
-                {/* Dynamic Custom Properties */}
-                {customProps.map((prop) => {
-                  const val = itemCustomMap[prop.key];
-                  if (prop.type === 'checkbox') {
-                    return (
-                      <label key={prop.id} className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-line bg-bg px-3 py-2">
-                        <span className="truncate text-xs font-medium text-muted">{prop.name}</span>
-                        <input
-                          type="checkbox"
-                          aria-label={prop.name}
-                          disabled={isReadOnly}
-                          checked={Boolean(val)}
-                          onChange={(e) => commitCustomValue(prop, e.target.checked)}
-                          className="h-4 w-4 shrink-0 accent-accent"
-                        />
-                      </label>
-                    );
-                  }
-
-                  if (prop.type === 'select' || prop.type === 'status') {
-                    const opts = prop.configJson.options ?? [];
-                    return (
-                      <label key={prop.id} className="flex min-w-0 flex-col gap-1">
-                        <span className="truncate text-xs font-medium text-muted">{prop.name}</span>
-                        <select
-                          aria-label={prop.name}
-                          disabled={isReadOnly}
-                          value={typeof val === 'string' ? val : ''}
-                          onChange={(e) => commitCustomValue(prop, e.target.value || null)}
-                          className="w-full min-w-0 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-sm text-ink focus:border-accent focus:outline-none disabled:opacity-60"
-                        >
-                          <option value="">—</option>
-                          {opts.map((opt) => (
-                            <option key={opt.key} value={opt.key}>
-                              {opt.label}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    );
-                  }
-
-                  if (prop.type === 'multi_select') {
-                    const opts = prop.configJson.options ?? [];
-                    const selected = Array.isArray(val) ? val : [];
-                    return (
-                      <div key={prop.id} className="flex min-w-0 flex-col gap-1 sm:col-span-2">
-                        <span className="text-xs font-medium text-muted">{prop.name}</span>
-                        <div className="flex flex-wrap gap-1.5">
-                          {opts.length === 0 ? (
-                            <span className="text-xs text-muted">Chưa có tùy chọn</span>
-                          ) : (
-                            opts.map((opt) => {
-                              const active = selected.includes(opt.key);
-                              return (
-                                <button
-                                  key={opt.key}
-                                  type="button"
-                                  disabled={isReadOnly}
-                                  aria-pressed={active}
-                                  onClick={() => {
-                                    const next = active
-                                      ? selected.filter((k) => k !== opt.key)
-                                      : [...selected, opt.key];
-                                    commitCustomValue(prop, next);
-                                  }}
-                                  className={`min-h-[36px] sm:min-h-0 rounded-full border px-2.5 py-1.5 sm:py-0.5 text-xs font-medium transition-colors ${
-                                    active
-                                      ? 'border-accent bg-accent-soft text-accent'
-                                      : 'border-line bg-bg text-muted hover:text-ink'
-                                  }`}
-                                >
-                                  {opt.label}
-                                </button>
-                              );
-                            })
-                          )}
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  if (prop.type === 'person') {
-                    return (
-                      <label key={prop.id} className="flex min-w-0 flex-col gap-1">
-                        <span className="truncate text-xs font-medium text-muted">{prop.name}</span>
-                        <select
-                          aria-label={prop.name}
-                          disabled={isReadOnly}
-                          value={typeof val === 'string' ? val : ''}
-                          onChange={(e) => commitCustomValue(prop, e.target.value || null)}
-                          className="w-full min-w-0 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-sm text-ink focus:border-accent focus:outline-none disabled:opacity-60"
-                        >
-                          <option value="">Chưa gán</option>
-                          {members.map((m) => (
-                            <option key={m.userId} value={m.userId}>
-                              {m.displayName}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    );
-                  }
-
-                  if (prop.type === 'date') {
-                    return (
-                      <label key={prop.id} className="flex min-w-0 flex-col gap-1">
-                        <span className="truncate text-xs font-medium text-muted">{prop.name}</span>
-                        <input
-                          type="date"
-                          aria-label={prop.name}
-                          disabled={isReadOnly}
-                          value={typeof val === 'string' ? extractDateOnlyInput(val) : ''}
-                          onChange={(e) =>
-                            commitCustomValue(
-                              prop,
-                              normalizeDateOnlyToIso(e.target.value)
-                            )
-                          }
-                          className="w-full min-w-0 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-sm text-ink focus:border-accent focus:outline-none disabled:opacity-60"
-                        />
-                      </label>
-                    );
-                  }
-
-                  // text, number, url
-                  const draft = customDrafts[prop.key] ?? '';
-                  return (
-                    <label key={prop.id} className="flex min-w-0 flex-col gap-1">
-                      <span className="truncate text-xs font-medium text-muted">{prop.name}</span>
-                      <input
-                        type={prop.type === 'number' ? 'number' : prop.type === 'url' ? 'url' : 'text'}
-                        aria-label={prop.name}
-                        disabled={isReadOnly}
-                        value={draft}
-                        onChange={(e) => {
-                          const nextRaw = e.target.value;
-                          setCustomDrafts((prev) => ({ ...prev, [prop.key]: nextRaw }));
-                          dirtyCustomKeysRef.current.add(prop.key);
-                          customKeyEditEpochRef.current.set(
-                            prop.key,
-                            (customKeyEditEpochRef.current.get(prop.key) ?? 0) + 1
-                          );
-                          const trimmed = nextRaw.trim();
-                          if (prop.type === 'number') {
-                            if (!trimmed) {
-                              pendingCustomValuesRef.current[prop.key] = null;
-                            } else {
-                              const num = Number(trimmed);
-                              if (Number.isFinite(num)) {
-                                pendingCustomValuesRef.current[prop.key] = num;
-                              } else {
-                                delete pendingCustomValuesRef.current[prop.key];
-                              }
-                            }
-                          } else {
-                            pendingCustomValuesRef.current[prop.key] = trimmed || null;
-                          }
-                        }}
-                        onBlur={() => {
-                          delete pendingCustomValuesRef.current[prop.key];
-                          const trimmed = draft.trim();
-                          const prevStr = val === null || val === undefined ? '' : String(val);
-                          const isEquivalentNumeric =
-                            prop.type === 'number' &&
-                            trimmed !== '' &&
-                            prevStr !== '' &&
-                            Number.isFinite(Number(trimmed)) &&
-                            Number.isFinite(Number(prevStr)) &&
-                            Number(trimmed) === Number(prevStr);
-                          if (trimmed === prevStr || isEquivalentNumeric) {
-                            dirtyCustomKeysRef.current.delete(prop.key);
-                            if (isEquivalentNumeric) {
-                              setCustomDrafts((prev) => ({ ...prev, [prop.key]: prevStr }));
-                            }
-                            return;
-                          }
-                          if (prop.type === 'number') {
-                            if (!trimmed) {
-                              commitCustomValue(prop, null);
-                            } else {
-                              const num = Number(trimmed);
-                              if (!Number.isFinite(num)) {
-                                setErrorMsg(`Giá trị "${prop.name}" phải là số hợp lệ.`);
-                                return;
-                              }
-                              commitCustomValue(prop, num);
-                            }
-                          } else {
-                            commitCustomValue(prop, trimmed || null);
-                          }
-                        }}
-                        className="w-full min-w-0 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-sm text-ink focus:border-accent focus:outline-none disabled:opacity-60"
-                      />
-                    </label>
+              {/* Shared Notion-style Vertical Properties List */}
+              <PropertiesList
+                key={item.id}
+                values={{
+                  statusKey: item.statusKey,
+                  priorityKey: item.priorityKey,
+                  assigneeId: item.assigneeId ?? null,
+                  startDate: item.startDate ?? null,
+                  dueDate: item.dueDate ?? null,
+                  customValues: itemCustomMap
+                }}
+                statusOptions={statusOptions}
+                priorityOptions={priorityOptions}
+                members={members}
+                properties={properties}
+                isReadOnly={isReadOnly}
+                customDrafts={customDrafts}
+                onCustomDraftChange={(prop, nextRaw) => {
+                  setCustomDrafts((prev) => ({ ...prev, [prop.key]: nextRaw }));
+                  dirtyCustomKeysRef.current.add(prop.key);
+                  customKeyEditEpochRef.current.set(
+                    prop.key,
+                    (customKeyEditEpochRef.current.get(prop.key) ?? 0) + 1
                   );
-                })}
-              </div>
+                  const trimmed = nextRaw.trim();
+                  if (prop.type === 'number') {
+                    if (!trimmed) {
+                      pendingCustomValuesRef.current[prop.key] = null;
+                    } else {
+                      const num = Number(trimmed);
+                      if (Number.isFinite(num)) {
+                        pendingCustomValuesRef.current[prop.key] = num;
+                      } else {
+                        delete pendingCustomValuesRef.current[prop.key];
+                      }
+                    }
+                  } else if (prop.type === 'url') {
+                    if (!trimmed) {
+                      pendingCustomValuesRef.current[prop.key] = null;
+                    } else if (isSafeHttpUrl(trimmed)) {
+                      pendingCustomValuesRef.current[prop.key] = trimmed;
+                    } else {
+                      delete pendingCustomValuesRef.current[prop.key];
+                    }
+                  } else {
+                    pendingCustomValuesRef.current[prop.key] = trimmed || null;
+                  }
+                }}
+                onCustomDraftDiscard={(propKey, normalizedValue) => {
+                  delete pendingCustomValuesRef.current[propKey];
+                  dirtyCustomKeysRef.current.delete(propKey);
+                  setCustomDrafts((prev) => ({ ...prev, [propKey]: normalizedValue }));
+                }}
+                onPatchCore={(patch) => triggerItemPatch(patch)}
+                onCommitCustom={(prop, nextVal) => commitCustomValue(prop, nextVal)}
+                onPopoverOpenChange={setPropertyPopoverOpen}
+                onAddProperty={onAddProperty}
+              />
 
               {/* Full TipTap Specification Editor */}
               <div>
@@ -1499,19 +1556,100 @@ export function SidePeekDrawer({
                 />
               </div>
 
-              {/* Comments Thread */}
-              <CommentThread key={item.pageId} pageId={item.pageId} />
+              {/* Comments & Activity Tabs (defaults to Comments so CommentThread stays immediately visible & aria-label="Bình luận" stays unique) */}
+              <div className="border-t border-line pt-4">
+                <div
+                  role="tablist"
+                  aria-label="Thảo luận và hoạt động"
+                  className="mb-1 flex flex-wrap items-center gap-1 border-b border-line pb-2"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeFooterTab === 'comments'}
+                    onClick={() => setActiveFooterTab('comments')}
+                    className={`inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                      activeFooterTab === 'comments'
+                        ? 'bg-accent-soft text-accent'
+                        : 'text-muted hover:bg-surface-hover hover:text-ink'
+                    }`}
+                  >
+                    <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Bình luận</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeFooterTab === 'activity'}
+                    onClick={() => setActiveFooterTab('activity')}
+                    className={`inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                      activeFooterTab === 'activity'
+                        ? 'bg-accent-soft text-accent'
+                        : 'text-muted hover:bg-surface-hover hover:text-ink'
+                    }`}
+                  >
+                    <Activity className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Hoạt động</span>
+                  </button>
+                </div>
+
+                {activeFooterTab === 'comments' ? (
+                  <CommentThread
+                    key={item.pageId}
+                    pageId={item.pageId}
+                    highlightedCommentId={highlightedCommentId}
+                    hideTopBorder
+                  />
+                ) : (
+                  <ActivityLogPanel
+                    key={`${databaseId}:${item.id}`}
+                    mode="item"
+                    databaseId={databaseId}
+                    itemId={item.id}
+                    statusOptions={statusOptions}
+                    priorityOptions={priorityOptions}
+                    members={members}
+                    properties={properties}
+                  />
+                )}
+              </div>
             </div>
           )}
         </div>
       </div>
+  );
+
+  return (
+    <>
+      {effectivePeekMode === 'side' ? (
+        <>
+          {/* Mobile-only backdrop so desktop Side-Peek stays 100% non-blocking */}
+          <div
+            aria-hidden="true"
+            data-testid="side-peek-mobile-backdrop"
+            className="fixed inset-0 z-40 bg-[var(--color-backdrop)] md:hidden"
+            onMouseDown={() => handleClose()}
+          />
+          {panelContent}
+        </>
+      ) : (
+        <div
+          data-testid="side-peek-center-backdrop"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--color-backdrop)] p-3 sm:p-6"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) handleClose();
+          }}
+        >
+          {panelContent}
+        </div>
+      )}
 
       {confirmDeleteTask && item && (
         <div
           role="dialog"
           aria-modal="true"
           aria-label="Xác nhận xóa công việc"
-          className="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto bg-[#2f2d28]/45 p-4"
+          className="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto bg-[var(--color-backdrop)] p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setConfirmDeleteTask(false);
           }}
@@ -1558,6 +1696,6 @@ export function SidePeekDrawer({
           onSaved={(tpl) => setTemplateSavedNotice(`Đã lưu mẫu "${tpl.name}" vào Kho mẫu Workspace.`)}
         />
       )}
-    </div>
+    </>
   );
 }

@@ -26,6 +26,7 @@ import {
 import { DEFAULT_PRIORITY_OPTIONS, DEFAULT_STATUS_OPTIONS } from '../../db/seed.js';
 import { AppError, assertUuid, parseJsonBody } from '../../lib/errors.js';
 import { generateTailPositionWithRebalance } from '../../lib/fractionalRebalance.js';
+import { stripPageYdoc } from '../../lib/pageSerializer.js';
 import { resolveSpaceBroadcastScope } from '../../lib/realtimeBus.js';
 import { getAuth, requireAuth, requireRole } from '../../middleware/auth.js';
 import { extractClientId } from '../../middleware/errorHandler.js';
@@ -412,7 +413,7 @@ export function createTemplatesRouter(deps: AppDeps): Hono<AppEnv> {
         scope
       );
 
-      return c.json({ kind: 'page' as const, page: createdPage }, 201);
+      return c.json({ kind: 'page' as const, page: stripPageYdoc(createdPage) }, 201);
     }
 
     // kind === 'task'
@@ -710,7 +711,7 @@ export function createTemplatesRouter(deps: AppDeps): Hono<AppEnv> {
       scope
     );
 
-    return c.json({ kind: 'task' as const, item: createdTask.item, page: createdTask.page }, 201);
+    return c.json({ kind: 'task' as const, item: createdTask.item, page: stripPageYdoc(createdTask.page) }, 201);
   });
 
   return router;

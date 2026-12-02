@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AlertCircle, ArrowRight, ShieldCheck } from 'lucide-react';
 import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { ApiClientError, api, clearAppQueryCache } from '../lib/api';
@@ -46,6 +46,12 @@ export function LoginPage() {
   const [workspaceSlug, setWorkspaceSlug] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (useWorkspaceStore.getState().isLoggingOut) {
+      useWorkspaceStore.getState().setIsLoggingOut(false);
+    }
+  }, []);
 
   if (session) {
     return <Navigate to={returnTo} replace />;

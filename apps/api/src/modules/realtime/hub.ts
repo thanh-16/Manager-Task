@@ -3,7 +3,15 @@ import type { Duplex } from 'node:stream';
 import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
-import type { RealtimeEvent, WorkspaceRole } from '@teamdesk/shared';
+import {
+  WS_MAX_PAYLOAD_BYTES,
+  YjsAwarenessMessageSchema,
+  YjsLeaveMessageSchema,
+  YjsSyncRequestMessageSchema,
+  YjsUpdateMessageSchema,
+  type RealtimeEvent,
+  type WorkspaceRole
+} from '@teamdesk/shared';
 import type { Database } from '../../db/client.js';
 import { pages, spaceMembers, spaces, taskDatabases, users, workspaceMembers } from '../../db/schema.js';
 import { verifyAccessToken } from '../../lib/jwt.js';
@@ -12,9 +20,12 @@ import {
   resolvePrivateSpaceAudience,
   resolveSpaceBroadcastScope,
   type BroadcastScope,
-  type RealtimePublisher
+  type RealtimePublisher,
+  type YjsResetCommitOptions,
+  type YjsResetGuard
 } from '../../lib/realtimeBus.js';
 import { AUTH_COOKIE_NAME } from '../../middleware/auth.js';
+import { YjsRoomManager } from './yjsManager.js';
 
 interface ClientMeta {
   userId: string;
@@ -27,13 +38,36 @@ interface ClientMeta {
   isAlive: boolean;
   tokens: number;
   lastRefillAt: number;
+  yjsTokens: number;
+  yjsLastRefillAt: number;
+  messageQueue: Promise<void>;
 }
 
 const WsClientFrameSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('ping') }),
   z.object({ type: z.literal('join_page'), pageId: z.string().uuid() }),
-  z.object({ type: z.literal('leave_page'), pageId: z.string().uuid() })
+  z.object({ type: z.literal('leave_page'), pageId: z.string().uuid() }),
+  YjsSyncRequestMessageSchema,
+  YjsUpdateMessageSchema,
+  YjsAwarenessMessageSchema,
+  YjsLeaveMessageSchema
 ]);
+type WsClientFrame = z.infer<typeof WsClientFrameSchema>;
+
+type PageAccessResult =
+  | {
+      ok: true;
+      id: string;
+      spaceId: string;
+      isPrivate: boolean;
+      isLocked: boolean;
+      rowVersion: number;
+      role: WorkspaceRole;
+    }
+  | {
+      ok: false;
+      deactivated: boolean;
+    };
 
 function parseCookieHeader(header: string | undefined, name: string): string | undefined {
   if (!header) return undefined;
@@ -65,13 +99,27 @@ function decodeRawWsData(raw: WebSocket.RawData): string {
   return '';
 }
 
+function getRawWsByteLength(raw: WebSocket.RawData): number {
+  if (typeof raw === 'string') return Buffer.byteLength(raw, 'utf8');
+  if (Buffer.isBuffer(raw)) return raw.byteLength;
+  if (Array.isArray(raw)) return raw.reduce((sum, buf) => sum + buf.byteLength, 0);
+  if (raw instanceof ArrayBuffer) return raw.byteLength;
+  if (ArrayBuffer.isView(raw)) {
+    const view = raw as ArrayBufferView;
+    return view.byteLength;
+  }
+  return 0;
+}
+
 const MAX_ROOMS_PER_SOCKET = 20;
 const MAX_SOCKETS_PER_USER = 15;
 const MAX_TOTAL_SOCKETS = 500;
-const WS_MAX_PAYLOAD_BYTES = 64 * 1024;
+const WS_CONTROL_MAX_PAYLOAD_BYTES = 64 * 1024;
 const WS_MAX_BUFFERED_BYTES = 1_048_576; // 1 MiB backpressure threshold
 const WS_BUCKET_MAX_TOKENS = 20;
 const WS_BUCKET_REFILL_PER_SEC = 10;
+const WS_YJS_BUCKET_MAX_TOKENS = 120;
+const WS_YJS_BUCKET_REFILL_PER_SEC = 60;
 
 export class RealtimeHub implements RealtimePublisher {
   private readonly wss: WebSocketServer;
@@ -79,6 +127,7 @@ export class RealtimeHub implements RealtimePublisher {
   private readonly rooms = new Map<string, Set<WebSocket>>();
   private readonly allowedOrigins: Set<string>;
   private readonly pendingByUser = new Map<string, number>();
+  private readonly yjsManager: YjsRoomManager;
   private pendingTotal = 0;
   private heartbeatTimer: NodeJS.Timeout | null = null;
 
@@ -94,11 +143,19 @@ export class RealtimeHub implements RealtimePublisher {
     this.wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD_BYTES });
     this.wss.on('connection', (ws: WebSocket, meta: ClientMeta) => this.handleConnection(ws, meta));
 
+    this.yjsManager = new YjsRoomManager(deps.db, deps.logger, {
+      sendDirect: (ws, event) => this.sendDirect(ws, event),
+      broadcastPageReset: (pageId, event, scope) => this.broadcastPage(pageId, event, scope),
+      broadcastAwarenessRemoval: (pageId, event, excludeSocket) => {
+        this.sendToRoom(`page:${pageId}`, event, undefined, excludeSocket);
+      }
+    });
+
     this.heartbeatTimer = setInterval(() => {
       const now = Date.now();
       for (const [ws, meta] of [...this.clients.entries()]) {
         if (meta.expiresAtMs !== null && now >= meta.expiresAtMs) {
-          this.cleanupClient(ws);
+          this.cleanupClient(ws, { revokeGrace: true });
           if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
             ws.close(1008, 'Session expired');
           }
@@ -221,6 +278,7 @@ export class RealtimeHub implements RealtimePublisher {
         return;
       }
 
+      const now = Date.now();
       const meta: ClientMeta = {
         userId,
         displayName: memberRows[0].displayName,
@@ -231,7 +289,10 @@ export class RealtimeHub implements RealtimePublisher {
         rooms: new Set<string>(),
         isAlive: true,
         tokens: WS_BUCKET_MAX_TOKENS,
-        lastRefillAt: Date.now()
+        lastRefillAt: now,
+        yjsTokens: WS_YJS_BUCKET_MAX_TOKENS,
+        yjsLastRefillAt: now,
+        messageQueue: Promise.resolve()
       };
 
       this.pendingTotal += 1;
@@ -283,106 +344,380 @@ export class RealtimeHub implements RealtimePublisher {
     });
 
     ws.on('message', (raw) => {
-      void this.handleClientMessage(ws, raw);
+      this.handleIncomingRawMessage(ws, raw);
     });
 
     ws.on('close', () => this.cleanupClient(ws));
     ws.on('error', () => this.cleanupClient(ws));
   }
 
-  private consumeSocketToken(meta: ClientMeta): boolean {
+  private refillBuckets(meta: ClientMeta): void {
     const now = Date.now();
-    const elapsedSec = Math.max(0, (now - meta.lastRefillAt) / 1000);
-    meta.tokens = Math.min(WS_BUCKET_MAX_TOKENS, meta.tokens + elapsedSec * WS_BUCKET_REFILL_PER_SEC);
+    const controlElapsedSec = Math.max(0, (now - meta.lastRefillAt) / 1000);
+    meta.tokens = Math.min(WS_BUCKET_MAX_TOKENS, meta.tokens + controlElapsedSec * WS_BUCKET_REFILL_PER_SEC);
     meta.lastRefillAt = now;
-    if (meta.tokens < 1) {
-      return false;
-    }
-    meta.tokens -= 1;
-    return true;
+
+    const yjsElapsedSec = Math.max(0, (now - meta.yjsLastRefillAt) / 1000);
+    meta.yjsTokens = Math.min(
+      WS_YJS_BUCKET_MAX_TOKENS,
+      meta.yjsTokens + yjsElapsedSec * WS_YJS_BUCKET_REFILL_PER_SEC
+    );
+    meta.yjsLastRefillAt = now;
   }
 
-  private async handleClientMessage(ws: WebSocket, raw: WebSocket.RawData): Promise<void> {
+  private closeRateLimited(ws: WebSocket): void {
+    this.cleanupClient(ws);
+    if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+      ws.close(1008, 'Rate limit exceeded');
+    }
+  }
+
+  private closeMessageTooBig(ws: WebSocket): void {
+    this.cleanupClient(ws);
+    if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+      ws.close(1009, 'Message too big');
+    }
+  }
+
+  private handleIncomingRawMessage(ws: WebSocket, raw: WebSocket.RawData): void {
+    const meta = this.clients.get(ws);
+    if (!meta) return;
+
+    this.refillBuckets(meta);
+
+    // Pre-parse DoS guard: if both control and Yjs buckets are exhausted, close immediately before JSON.parse
+    if (meta.tokens < 1 && meta.yjsTokens < 1) {
+      this.closeRateLimited(ws);
+      return;
+    }
+
+    const rawByteLength = getRawWsByteLength(raw);
+
+    let parsedJson: unknown;
     try {
-      const meta = this.clients.get(ws);
-      if (!meta) return;
-
-      // Per-socket token-bucket rate limiter enforced BEFORE JSON.parse or DB queries
-      if (!this.consumeSocketToken(meta)) {
-        this.cleanupClient(ws);
-        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-          ws.close(1008, 'Rate limit exceeded');
-        }
-        return;
-      }
-
       const rawText = decodeRawWsData(raw);
-      const parsedJson = JSON.parse(rawText) as unknown;
-      const frame = WsClientFrameSchema.safeParse(parsedJson);
-      if (!frame.success) return;
+      parsedJson = JSON.parse(rawText) as unknown;
+    } catch {
+      if (rawByteLength > WS_CONTROL_MAX_PAYLOAD_BYTES) {
+        this.closeMessageTooBig(ws);
+        return;
+      }
+      if (meta.tokens < 1) {
+        this.closeRateLimited(ws);
+        return;
+      }
+      meta.tokens -= 1;
+      return;
+    }
 
-      const msg = frame.data;
-      if (msg.type === 'ping') {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'pong' }));
+    const msgType =
+      parsedJson !== null && typeof parsedJson === 'object'
+        ? (parsedJson as { type?: unknown }).type
+        : undefined;
+    const isYjsPayloadFrame =
+      msgType === 'yjs:update' || msgType === 'yjs:awareness' || msgType === 'yjs:sync_request';
+
+    // Keep non-Yjs control frames strictly bounded to 64 KiB while allowing up to 512 KiB for Yjs frames
+    if (!isYjsPayloadFrame && rawByteLength > WS_CONTROL_MAX_PAYLOAD_BYTES) {
+      this.closeMessageTooBig(ws);
+      return;
+    }
+
+    const isHighFreqYjs = msgType === 'yjs:update' || msgType === 'yjs:awareness';
+
+    if (isHighFreqYjs) {
+      if (meta.yjsTokens < 1) {
+        this.closeRateLimited(ws);
+        return;
+      }
+      meta.yjsTokens -= 1;
+    } else {
+      if (meta.tokens < 1) {
+        this.closeRateLimited(ws);
+        return;
+      }
+      meta.tokens -= 1;
+    }
+
+    const frame = WsClientFrameSchema.safeParse(parsedJson);
+    if (!frame.success) {
+      // Prevent malformed-frame flood from abusing the larger Yjs bucket
+      if (isHighFreqYjs) {
+        if (meta.tokens < 1) {
+          this.closeRateLimited(ws);
+          return;
+        }
+        meta.tokens -= 1;
+      }
+      return;
+    }
+
+    const msg = frame.data;
+    // Strict per-socket FIFO async queue so pipelined join_page -> yjs:sync_request -> yjs:update never race
+    meta.messageQueue = meta.messageQueue
+      .then(() => this.dispatchClientMessage(ws, msg))
+      .catch(() => {
+        // Ignore unexpected frame dispatch failures without crashing server
+      });
+  }
+
+  private async checkPageAccess(ws: WebSocket, meta: ClientMeta, pageId: string): Promise<PageAccessResult> {
+    const rows = await this.deps.db
+      .select({
+        id: pages.id,
+        spaceId: pages.spaceId,
+        isPrivate: spaces.isPrivate,
+        isLocked: pages.isLocked,
+        rowVersion: pages.rowVersion,
+        deletedAt: pages.deletedAt,
+        memberUserId: spaceMembers.userId,
+        workspaceRole: workspaceMembers.role,
+        userIsActive: users.isActive,
+        memberIsActive: workspaceMembers.isActive
+      })
+      .from(pages)
+      .innerJoin(spaces, eq(spaces.id, pages.spaceId))
+      .innerJoin(
+        workspaceMembers,
+        and(eq(workspaceMembers.workspaceId, pages.workspaceId), eq(workspaceMembers.userId, meta.userId))
+      )
+      .innerJoin(users, eq(users.id, workspaceMembers.userId))
+      .leftJoin(
+        spaceMembers,
+        and(eq(spaceMembers.spaceId, spaces.id), eq(spaceMembers.userId, meta.userId))
+      )
+      .where(and(eq(pages.id, pageId), eq(pages.workspaceId, meta.workspaceId)))
+      .limit(1);
+
+    const row = rows[0];
+    if (!row) {
+      return { ok: false, deactivated: false };
+    }
+    if (!row.userIsActive || !row.memberIsActive) {
+      return { ok: false, deactivated: true };
+    }
+
+    const role = row.workspaceRole as WorkspaceRole;
+    if (meta.role !== role) {
+      meta.role = role;
+      this.yjsManager.updateSubscriberRole(ws, role, {
+        workspaceId: meta.workspaceId,
+        userId: meta.userId
+      });
+    }
+
+    if (row.deletedAt !== null) {
+      return { ok: false, deactivated: false };
+    }
+    if (row.isPrivate && role !== 'admin' && !row.memberUserId) {
+      return { ok: false, deactivated: false };
+    }
+
+    return {
+      ok: true,
+      id: row.id,
+      spaceId: row.spaceId,
+      isPrivate: Boolean(row.isPrivate),
+      isLocked: Boolean(row.isLocked),
+      rowVersion: row.rowVersion,
+      role
+    };
+  }
+
+  private handleAccessDeniedForPage(ws: WebSocket, meta: ClientMeta, pageId: string, deactivated: boolean): void {
+    if (deactivated) {
+      this.cleanupClient(ws, { revokeGrace: true });
+      this.yjsManager.revokeUserGrace(meta.workspaceId, meta.userId);
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close(1008, 'Account deactivated');
+      }
+      return;
+    }
+    const roomId = `page:${pageId}`;
+    this.yjsManager.detachSocket(ws, pageId, { revokeGrace: true });
+    this.yjsManager.revokeUserGrace(meta.workspaceId, meta.userId, pageId);
+    if (meta.rooms.has(roomId)) {
+      this.removeSocketFromRoomOnly(ws, roomId);
+      this.emitPresence(roomId);
+    }
+  }
+
+  private async dispatchClientMessage(ws: WebSocket, msg: WsClientFrame): Promise<void> {
+    const meta = this.clients.get(ws);
+    if (!meta || ws.readyState !== WebSocket.OPEN) return;
+
+    if (msg.type === 'ping') {
+      this.sendRawString(ws, JSON.stringify({ type: 'pong' }), 'ping');
+      return;
+    }
+
+    if (msg.type === 'join_page') {
+      const roomId = `page:${msg.pageId}`;
+      if (!meta.rooms.has(roomId) && meta.rooms.size >= MAX_ROOMS_PER_SOCKET) return;
+
+      const access = await this.checkPageAccess(ws, meta, msg.pageId);
+      if (!access.ok) {
+        if (access.deactivated) {
+          this.handleAccessDeniedForPage(ws, meta, msg.pageId, true);
         }
         return;
       }
+      if (ws.readyState !== WebSocket.OPEN || !this.clients.has(ws)) return;
+      if (!meta.rooms.has(roomId) && meta.rooms.size >= MAX_ROOMS_PER_SOCKET) return;
 
-      if (msg.type === 'join_page') {
+      this.joinRoom(ws, roomId);
+      this.emitPresence(roomId);
+      return;
+    }
+
+    if (msg.type === 'leave_page') {
+      const roomId = `page:${msg.pageId}`;
+      this.yjsManager.detachSocket(ws, msg.pageId);
+      if (!meta.rooms.has(roomId)) return;
+      this.leaveRoom(ws, roomId);
+      this.emitPresence(roomId);
+      return;
+    }
+
+    if (msg.type === 'yjs:leave') {
+      this.yjsManager.detachSocket(ws, msg.pageId);
+      return;
+    }
+
+    if (msg.type === 'yjs:sync_request') {
+      const roomId = `page:${msg.pageId}`;
+      const lockVersionBeforeAccess = this.yjsManager.getLockVersion(msg.pageId);
+      const access = await this.checkPageAccess(ws, meta, msg.pageId);
+      if (!access.ok) {
+        this.handleAccessDeniedForPage(ws, meta, msg.pageId, access.deactivated);
+        return;
+      }
+      if (ws.readyState !== WebSocket.OPEN || !this.clients.has(ws)) return;
+
+      if (!meta.rooms.has(roomId)) {
         if (meta.rooms.size >= MAX_ROOMS_PER_SOCKET) return;
-
-        // Enforce strict tenant isolation + live RBAC + private space membership check
-        const ownedPage = await this.deps.db
-          .select({
-            id: pages.id,
-            isPrivate: spaces.isPrivate,
-            memberUserId: spaceMembers.userId,
-            workspaceRole: workspaceMembers.role,
-            userIsActive: users.isActive,
-            memberIsActive: workspaceMembers.isActive
-          })
-          .from(pages)
-          .innerJoin(spaces, eq(spaces.id, pages.spaceId))
-          .innerJoin(
-            workspaceMembers,
-            and(eq(workspaceMembers.workspaceId, pages.workspaceId), eq(workspaceMembers.userId, meta.userId))
-          )
-          .innerJoin(users, eq(users.id, workspaceMembers.userId))
-          .leftJoin(
-            spaceMembers,
-            and(eq(spaceMembers.spaceId, spaces.id), eq(spaceMembers.userId, meta.userId))
-          )
-          .where(
-            and(
-              eq(pages.id, msg.pageId),
-              eq(pages.workspaceId, meta.workspaceId),
-              isNull(pages.deletedAt)
-            )
-          )
-          .limit(1);
-
-        const row = ownedPage[0];
-        if (!row || !row.userIsActive || !row.memberIsActive) return;
-        meta.role = row.workspaceRole as WorkspaceRole;
-        if (row.isPrivate && row.workspaceRole !== 'admin' && !row.memberUserId) return;
-        if (ws.readyState !== WebSocket.OPEN || !this.clients.has(ws)) return;
-        if (meta.rooms.size >= MAX_ROOMS_PER_SOCKET) return;
-
-        const roomId = `page:${msg.pageId}`;
         this.joinRoom(ws, roomId);
         this.emitPresence(roomId);
+      }
+
+      const syncState = await this.yjsManager.handleSyncRequest(ws, {
+        pageId: msg.pageId,
+        workspaceId: meta.workspaceId,
+        userId: meta.userId,
+        role: access.role,
+        rowVersion: access.rowVersion,
+        isLocked: access.isLocked,
+        expectedLockVersion: lockVersionBeforeAccess,
+        stateVectorBase64: msg.stateVector
+      });
+
+      if (syncState) {
+        if (ws.readyState === WebSocket.OPEN && this.clients.has(ws) && meta.rooms.has(roomId)) {
+          let outgoingSyncState = syncState;
+          if (meta.role !== access.role) {
+            this.yjsManager.updateSubscriberRole(ws, meta.role, {
+              workspaceId: meta.workspaceId,
+              userId: meta.userId
+            });
+            if (meta.role === 'viewer') {
+              outgoingSyncState = {
+                ...syncState,
+                canWrite: false,
+                shouldSeed: false
+              };
+            }
+          }
+          this.sendDirect(ws, outgoingSyncState);
+        } else {
+          this.yjsManager.detachSocket(ws, msg.pageId, { revokeGrace: true });
+        }
+      }
+      return;
+    }
+
+    if (msg.type === 'yjs:update') {
+      const roomId = `page:${msg.pageId}`;
+      if (!meta.rooms.has(roomId)) return;
+
+      const lockVersionBeforeAccess = this.yjsManager.getLockVersion(msg.pageId);
+      const access = await this.checkPageAccess(ws, meta, msg.pageId);
+      if (!access.ok) {
+        this.handleAccessDeniedForPage(ws, meta, msg.pageId, access.deactivated);
+        return;
+      }
+      if (ws.readyState !== WebSocket.OPEN || !this.clients.has(ws) || !meta.rooms.has(roomId)) return;
+
+      // Strict RBAC & lock enforcement
+      if (access.role === 'viewer' || access.isLocked) {
         return;
       }
 
-      if (msg.type === 'leave_page') {
-        const roomId = `page:${msg.pageId}`;
-        if (!meta.rooms.has(roomId)) return;
-        this.leaveRoom(ws, roomId);
-        this.emitPresence(roomId);
+      const applied = this.yjsManager.applyClientUpdate(ws, {
+        pageId: msg.pageId,
+        role: access.role,
+        isLocked: access.isLocked,
+        expectedLockVersion: lockVersionBeforeAccess,
+        updateBase64: msg.update,
+        epoch: msg.epoch,
+        isSeed: msg.isSeed
+      });
+      if (!applied.applied) return;
+
+      const outEvent: RealtimeEvent = {
+        type: 'yjs:update',
+        pageId: msg.pageId,
+        update: msg.update,
+        epoch: applied.epoch,
+        actorId: meta.userId,
+        clientId: msg.clientId ?? null
+      };
+
+      if (access.isPrivate) {
+        const allowedUserIds = await resolvePrivateSpaceAudience(this.deps.db, meta.workspaceId, access.spaceId);
+        const allowedSet = new Set(allowedUserIds);
+        this.prunePageRoom(msg.pageId, allowedSet);
+        this.sendToRoom(roomId, outEvent, allowedSet, ws);
+      } else {
+        this.sendToRoom(roomId, outEvent, undefined, ws);
       }
-    } catch {
-      // Ignore malformed frames without crashing server
+      return;
+    }
+
+    if (msg.type === 'yjs:awareness') {
+      const roomId = `page:${msg.pageId}`;
+      if (!meta.rooms.has(roomId)) return;
+
+      const access = await this.checkPageAccess(ws, meta, msg.pageId);
+      if (!access.ok) {
+        this.handleAccessDeniedForPage(ws, meta, msg.pageId, access.deactivated);
+        return;
+      }
+      if (ws.readyState !== WebSocket.OPEN || !this.clients.has(ws) || !meta.rooms.has(roomId)) return;
+
+      const applied = this.yjsManager.applyClientAwareness(ws, {
+        pageId: msg.pageId,
+        updateBase64: msg.update,
+        epoch: msg.epoch
+      });
+      if (!applied.applied) return;
+
+      const outEvent: RealtimeEvent = {
+        type: 'yjs:awareness',
+        pageId: msg.pageId,
+        update: applied.updateBase64,
+        epoch: applied.epoch,
+        actorId: meta.userId,
+        clientId: msg.clientId ?? null
+      };
+
+      if (access.isPrivate) {
+        const allowedUserIds = await resolvePrivateSpaceAudience(this.deps.db, meta.workspaceId, access.spaceId);
+        const allowedSet = new Set(allowedUserIds);
+        this.prunePageRoom(msg.pageId, allowedSet);
+        this.sendToRoom(roomId, outEvent, allowedSet, ws);
+      } else {
+        this.sendToRoom(roomId, outEvent, undefined, ws);
+      }
     }
   }
 
@@ -398,7 +733,7 @@ export class RealtimeHub implements RealtimePublisher {
     set.add(ws);
   }
 
-  private leaveRoom(ws: WebSocket, roomId: string): void {
+  private removeSocketFromRoomOnly(ws: WebSocket, roomId: string): void {
     const meta = this.clients.get(ws);
     if (meta) meta.rooms.delete(roomId);
     const set = this.rooms.get(roomId);
@@ -408,7 +743,14 @@ export class RealtimeHub implements RealtimePublisher {
     }
   }
 
-  private cleanupClient(ws: WebSocket): void {
+  private leaveRoom(ws: WebSocket, roomId: string): void {
+    this.removeSocketFromRoomOnly(ws, roomId);
+    if (roomId.startsWith('page:')) {
+      this.yjsManager.detachSocket(ws, roomId.slice(5));
+    }
+  }
+
+  private cleanupClient(ws: WebSocket, opts?: { revokeGrace?: boolean }): void {
     const meta = this.clients.get(ws);
     if (!meta) return;
     const pageRooms = [...meta.rooms].filter((r) => r.startsWith('page:'));
@@ -421,7 +763,11 @@ export class RealtimeHub implements RealtimePublisher {
     }
     this.clients.delete(ws);
     for (const roomId of pageRooms) {
+      this.yjsManager.detachSocket(ws, roomId.slice(5), opts);
       this.emitPresence(roomId);
+    }
+    if (opts?.revokeGrace) {
+      this.yjsManager.revokeUserGrace(meta.workspaceId, meta.userId);
     }
   }
 
@@ -442,36 +788,52 @@ export class RealtimeHub implements RealtimePublisher {
     this.sendToRoom(roomId, event);
   }
 
-  private sendToRoom(roomId: string, event: RealtimeEvent, allowedUserIds?: Set<string>): void {
+  private sendRawString(ws: WebSocket, serialized: string, context: string): void {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    if (ws.bufferedAmount > WS_MAX_BUFFERED_BYTES) {
+      this.deps.logger.warn({ context, bufferedAmount: ws.bufferedAmount }, 'ws_slow_consumer_evicted');
+      this.cleanupClient(ws);
+      ws.terminate();
+      return;
+    }
+    try {
+      ws.send(serialized);
+    } catch (err) {
+      this.deps.logger.warn(
+        { context, err: err instanceof Error ? err.message : String(err) },
+        'ws_send_failed'
+      );
+      this.cleanupClient(ws);
+      ws.terminate();
+    }
+  }
+
+  private sendDirect(ws: WebSocket, event: RealtimeEvent): void {
+    this.sendRawString(ws, JSON.stringify(event), event.type);
+  }
+
+  private sendToRoom(
+    roomId: string,
+    event: RealtimeEvent,
+    allowedUserIds?: Set<string>,
+    excludeSocket?: WebSocket
+  ): void {
     const sockets = this.rooms.get(roomId);
     if (!sockets || sockets.size === 0) return;
     const serialized = JSON.stringify(event);
     for (const ws of [...sockets]) {
+      if (excludeSocket && ws === excludeSocket) continue;
       if (ws.readyState !== WebSocket.OPEN) continue;
       if (allowedUserIds !== undefined) {
         const meta = this.clients.get(ws);
         if (!meta || !allowedUserIds.has(meta.userId)) continue;
       }
-      if (ws.bufferedAmount > WS_MAX_BUFFERED_BYTES) {
-        this.deps.logger.warn({ roomId, bufferedAmount: ws.bufferedAmount }, 'ws_slow_consumer_evicted');
-        this.cleanupClient(ws);
-        ws.terminate();
-        continue;
-      }
-      try {
-        ws.send(serialized);
-      } catch (err) {
-        this.deps.logger.warn(
-          { roomId, err: err instanceof Error ? err.message : String(err) },
-          'ws_send_failed'
-        );
-        this.cleanupClient(ws);
-        ws.terminate();
-      }
+      this.sendRawString(ws, serialized, roomId);
     }
   }
 
   private prunePageRoom(pageId: string, allowedUserIds: Set<string>): void {
+    this.yjsManager.revokePageGraceExcept(pageId, allowedUserIds);
     const roomId = `page:${pageId}`;
     const sockets = this.rooms.get(roomId);
     if (!sockets || sockets.size === 0) return;
@@ -483,8 +845,12 @@ export class RealtimeHub implements RealtimePublisher {
       }
     }
     if (toEvict.length === 0) return;
+    // Remove all evicted sockets from the room FIRST so no awareness removal frame leaks to another evicted socket
     for (const ws of toEvict) {
-      this.leaveRoom(ws, roomId);
+      this.removeSocketFromRoomOnly(ws, roomId);
+    }
+    for (const ws of toEvict) {
+      this.yjsManager.detachSocket(ws, pageId, { revokeGrace: true });
     }
     this.emitPresence(roomId);
   }
@@ -522,6 +888,10 @@ export class RealtimeHub implements RealtimePublisher {
     event: RealtimeEvent,
     scope?: BroadcastScope
   ): Promise<void> {
+    if (event.type === 'notification:created') {
+      this.sendToRoom(`workspace:${workspaceId}`, event, new Set([event.recipientUserId]));
+      return;
+    }
     try {
       const spaceId = await this.resolveEventSpaceId(workspaceId, event, scope);
       if (!spaceId) return;
@@ -544,6 +914,10 @@ export class RealtimeHub implements RealtimePublisher {
     event: RealtimeEvent,
     scope?: BroadcastScope
   ): Promise<void> {
+    if (event.type === 'notification:created') {
+      this.sendToRoom(`page:${pageId}`, event, new Set([event.recipientUserId]));
+      return;
+    }
     try {
       const pageRows = await this.deps.db
         .select({ workspaceId: pages.workspaceId, spaceId: pages.spaceId })
@@ -570,12 +944,16 @@ export class RealtimeHub implements RealtimePublisher {
   }
 
   private async evictSpaceRoomsFromDb(spaceId: string, allowedSet: Set<string>): Promise<void> {
-    const activePageIds: string[] = [];
+    const activePageIdSet = new Set<string>();
     for (const roomId of this.rooms.keys()) {
       if (roomId.startsWith('page:')) {
-        activePageIds.push(roomId.slice(5));
+        activePageIdSet.add(roomId.slice(5));
       }
     }
+    for (const pid of this.yjsManager.getActivePageIds()) {
+      activePageIdSet.add(pid);
+    }
+    const activePageIds = [...activePageIdSet];
     if (activePageIds.length === 0) return;
 
     const spacePages = await this.deps.db
@@ -586,21 +964,32 @@ export class RealtimeHub implements RealtimePublisher {
     for (const p of spacePages) {
       this.prunePageRoom(p.id, allowedSet);
     }
+    if (allowedSet.size === 0 && spacePages.length > 0) {
+      this.yjsManager.destroyRooms(spacePages.map((p) => p.id));
+    }
   }
 
   public broadcastWorkspace(workspaceId: string, event: RealtimeEvent, scope?: BroadcastScope): void {
-    if (scope?.isPrivate === false) {
-      this.sendToRoom(`workspace:${workspaceId}`, event);
+    if (event.type === 'notification:created') {
+      this.sendToRoom(`workspace:${workspaceId}`, event, new Set([event.recipientUserId]));
       return;
     }
-    if (scope?.isPrivate === true && scope.allowedUserIds !== undefined) {
+    if (scope?.allowedUserIds !== undefined) {
       this.sendToRoom(`workspace:${workspaceId}`, event, new Set(scope.allowedUserIds));
+      return;
+    }
+    if (scope?.isPrivate === false) {
+      this.sendToRoom(`workspace:${workspaceId}`, event);
       return;
     }
     void this.resolveAndBroadcastWorkspace(workspaceId, event, scope);
   }
 
   public broadcastPage(pageId: string, event: RealtimeEvent, scope?: BroadcastScope): void {
+    if (event.type === 'notification:created') {
+      this.sendToRoom(`page:${pageId}`, event, new Set([event.recipientUserId]));
+      return;
+    }
     if (scope?.isPrivate === false) {
       this.sendToRoom(`page:${pageId}`, event);
       return;
@@ -620,9 +1009,32 @@ export class RealtimeHub implements RealtimePublisher {
       for (const pageId of pageIds) {
         this.prunePageRoom(pageId, allowedSet);
       }
+      if (allowedUserIds.length === 0 && pageIds.length > 0) {
+        this.yjsManager.destroyRooms(pageIds);
+      }
       return;
     }
     void this.evictSpaceRoomsFromDb(spaceId, allowedSet);
+  }
+
+  public beginYjsReset(pageId: string): YjsResetGuard {
+    return this.yjsManager.beginReset(pageId);
+  }
+
+  public async resetYjsRoom(pageId: string, opts: YjsResetCommitOptions): Promise<void> {
+    await this.yjsManager.resetRoom(pageId, opts);
+  }
+
+  public isActiveYjsEditor(pageId: string, userId: string, workspaceId: string, epoch: number): boolean {
+    return this.yjsManager.isActiveYjsEditor(pageId, userId, workspaceId, epoch);
+  }
+
+  public notifyYjsPageLocked(pageId: string, isLocked: boolean): void {
+    this.yjsManager.notifyPageLocked(pageId, isLocked);
+  }
+
+  public evictYjsPages(pageIds: string[]): void {
+    this.yjsManager.destroyRooms(pageIds);
   }
 
   private disconnectUserSockets(userId: string, workspaceId?: string): void {
@@ -633,11 +1045,13 @@ export class RealtimeHub implements RealtimePublisher {
       }
     }
     for (const ws of toClose) {
-      this.cleanupClient(ws);
+      this.cleanupClient(ws, { revokeGrace: true });
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
         ws.close(1008, 'Account deactivated');
       }
     }
+    // Revoke any active Yjs detached-snapshot grace window even if no sockets are currently open
+    this.yjsManager.revokeUserGrace(workspaceId, userId);
   }
 
   public async syncUserAccess(
@@ -656,18 +1070,19 @@ export class RealtimeHub implements RealtimePublisher {
     }
 
     const wsRoom = this.rooms.get(`workspace:${workspaceId}`);
-    if (!wsRoom || wsRoom.size === 0) return;
-
     const userSockets: WebSocket[] = [];
-    for (const ws of wsRoom) {
-      const meta = this.clients.get(ws);
-      if (meta && meta.userId === userId) {
-        userSockets.push(ws);
+    if (wsRoom) {
+      for (const ws of wsRoom) {
+        const meta = this.clients.get(ws);
+        if (meta && meta.userId === userId) {
+          userSockets.push(ws);
+        }
       }
     }
-    if (userSockets.length === 0) return;
+    const gracePageIds = this.yjsManager.getUserGracePageIds(workspaceId, userId);
+    if (userSockets.length === 0 && gracePageIds.length === 0) return;
 
-    const pageIdSet = new Set<string>();
+    const pageIdSet = new Set<string>(gracePageIds);
     for (const ws of userSockets) {
       const meta = this.clients.get(ws);
       if (!meta) continue;
@@ -704,9 +1119,15 @@ export class RealtimeHub implements RealtimePublisher {
     }
 
     const nextRole = member.role as WorkspaceRole;
+    if (nextRole === 'viewer') {
+      this.yjsManager.revokeUserGrace(workspaceId, userId);
+    }
     for (const ws of userSockets) {
       const meta = this.clients.get(ws);
-      if (meta) meta.role = nextRole;
+      if (meta) {
+        meta.role = nextRole;
+        this.yjsManager.updateSubscriberRole(ws, nextRole, { workspaceId, userId });
+      }
     }
 
     if (pageIdSet.size === 0) return;
@@ -733,11 +1154,13 @@ export class RealtimeHub implements RealtimePublisher {
         row!.deletedAt === null &&
         (!row!.isPrivate || nextRole === 'admin' || Boolean(row!.memberUserId));
       if (!allowed) {
+        this.yjsManager.revokeUserGrace(workspaceId, userId, pageId);
         const roomId = `page:${pageId}`;
         for (const ws of userSockets) {
           const meta = this.clients.get(ws);
           if (meta?.rooms.has(roomId)) {
-            this.leaveRoom(ws, roomId);
+            this.removeSocketFromRoomOnly(ws, roomId);
+            this.yjsManager.detachSocket(ws, pageId, { revokeGrace: true });
             evictedRooms.add(roomId);
           }
         }
@@ -757,11 +1180,12 @@ export class RealtimeHub implements RealtimePublisher {
       }
     }
     for (const ws of toClose) {
-      this.cleanupClient(ws);
+      this.cleanupClient(ws, { revokeGrace: true });
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
         ws.close(1008, reason);
       }
     }
+    this.yjsManager.revokeUserGrace(undefined, userId);
   }
 
   public async close(): Promise<void> {
@@ -777,5 +1201,6 @@ export class RealtimeHub implements RealtimePublisher {
     await new Promise<void>((resolve) => {
       this.wss.close(() => resolve());
     });
+    await this.yjsManager.close();
   }
 }

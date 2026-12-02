@@ -6,6 +6,107 @@ import { useWorkspaceStore } from '../store/useWorkspaceStore';
 
 const MAX_SESSION_RETRY_ATTEMPTS = 6;
 
+export type WsServerYjsEvent = Extract<
+  RealtimeEvent,
+  { type: 'yjs:sync_state' | 'yjs:update' | 'yjs:awareness' | 'yjs:reset' }
+>;
+
+export interface RealtimeTransport {
+  isConnected: () => boolean;
+  send: (frame: Record<string, unknown>) => boolean;
+  subscribeYjs: (pageId: string, handler: (event: WsServerYjsEvent) => void) => () => void;
+  subscribeConnection: (handler: (connected: boolean) => void) => () => void;
+  ensurePageJoined: (pageId: string) => void;
+}
+
+let activeSocket: WebSocket | null = null;
+let activeJoinedPageRef: { current: string | null } | null = null;
+const yjsSubscribers = new Map<string, Set<(event: WsServerYjsEvent) => void>>();
+const connectionSubscribers = new Set<(connected: boolean) => void>();
+
+function notifyConnectionSubscribers(connected: boolean): void {
+  for (const handler of [...connectionSubscribers]) {
+    try {
+      handler(connected);
+    } catch {
+      // Isolate subscriber errors
+    }
+  }
+}
+
+function dispatchYjsEvent(event: WsServerYjsEvent): void {
+  const subs = yjsSubscribers.get(event.pageId);
+  if (!subs || subs.size === 0) return;
+  for (const handler of [...subs]) {
+    try {
+      handler(event);
+    } catch {
+      // Isolate subscriber errors
+    }
+  }
+}
+
+export const realtimeTransport: RealtimeTransport = {
+  isConnected: () => activeSocket !== null && activeSocket.readyState === WebSocket.OPEN,
+  send: (frame) => {
+    if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
+      activeSocket.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  subscribeYjs: (pageId, handler) => {
+    let set = yjsSubscribers.get(pageId);
+    if (!set) {
+      set = new Set();
+      yjsSubscribers.set(pageId, set);
+    }
+    set.add(handler);
+    return () => {
+      const current = yjsSubscribers.get(pageId);
+      if (!current) return;
+      current.delete(handler);
+      if (current.size === 0) {
+        yjsSubscribers.delete(pageId);
+      }
+    };
+  },
+  subscribeConnection: (handler) => {
+    connectionSubscribers.add(handler);
+    return () => {
+      connectionSubscribers.delete(handler);
+    };
+  },
+  ensurePageJoined: (pageId) => {
+    if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const prev = activeJoinedPageRef?.current ?? null;
+    if (prev === pageId) {
+      return;
+    }
+    if (prev) {
+      try {
+        activeSocket.send(JSON.stringify({ type: 'leave_page', pageId: prev }));
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      activeSocket.send(JSON.stringify({ type: 'join_page', pageId }));
+      if (activeJoinedPageRef) {
+        activeJoinedPageRef.current = pageId;
+      }
+    } catch {
+      // ignore
+    }
+  }
+};
+
 function buildWsUrl(): string {
   const envUrl = (import.meta.env.VITE_WS_URL as string | undefined)?.trim();
   if (envUrl) return envUrl;
@@ -60,6 +161,7 @@ export function useRealtimeConnection(activePageId: string | null) {
     let rateLimitAttempt = 0;
     let sessionRetryAttempt = 0;
     let pausedForNetwork: 'none' | 'session' = 'none';
+    const toastedNotificationIds = new Set<string>();
 
     function scheduleSessionCheck(delayMs: number) {
       if (disposed) return;
@@ -126,11 +228,17 @@ export function useRealtimeConnection(activePageId: string | null) {
         rateLimitAttempt = 0;
         sessionRetryAttempt = 0;
         pausedForNetwork = 'none';
+
+        activeSocket = ws;
+        activeJoinedPageRef = joinedPageRef;
         setWsConnected(true);
+
         if (activePageIdRef.current) {
           ws.send(JSON.stringify({ type: 'join_page', pageId: activePageIdRef.current }));
           joinedPageRef.current = activePageIdRef.current;
         }
+        notifyConnectionSubscribers(true);
+
         if (isReconnect) {
           void queryClient.invalidateQueries({ queryKey: ['spaces'] });
           void queryClient.invalidateQueries({ queryKey: ['space-tree'] });
@@ -138,6 +246,9 @@ export function useRealtimeConnection(activePageId: string | null) {
           void queryClient.invalidateQueries({ queryKey: ['page'] });
           void queryClient.invalidateQueries({ queryKey: ['database-item'] });
           void queryClient.invalidateQueries({ queryKey: ['comments'] });
+          void queryClient.invalidateQueries({ queryKey: ['notifications'] });
+          void queryClient.invalidateQueries({ queryKey: ['activity'] });
+          void queryClient.invalidateQueries({ queryKey: ['page-versions'] });
         }
       };
 
@@ -145,6 +256,51 @@ export function useRealtimeConnection(activePageId: string | null) {
         if (disposed || wsRef.current !== ws) return;
         try {
           const event = JSON.parse(String(ev.data)) as RealtimeEvent;
+
+          if (
+            event.type === 'yjs:sync_state' ||
+            event.type === 'yjs:update' ||
+            event.type === 'yjs:awareness'
+          ) {
+            dispatchYjsEvent(event);
+            return;
+          }
+
+          if (event.type === 'yjs:reset') {
+            dispatchYjsEvent(event);
+            void queryClient.invalidateQueries({ queryKey: ['page', event.pageId] });
+            void queryClient.invalidateQueries({ queryKey: ['database-item'] });
+            void queryClient.invalidateQueries({ queryKey: ['page-versions', event.pageId] });
+            void queryClient.invalidateQueries({ queryKey: ['activity'] });
+            return;
+          }
+
+          if (event.type === 'notification:created') {
+            if (event.workspaceId !== workspaceId || event.recipientUserId !== userId) {
+              return;
+            }
+            void queryClient.invalidateQueries({ queryKey: ['notifications'] });
+            if (
+              event.notificationType !== 'due_soon' &&
+              event.notificationId &&
+              !toastedNotificationIds.has(event.notificationId)
+            ) {
+              toastedNotificationIds.add(event.notificationId);
+              if (toastedNotificationIds.size > 200) {
+                const oldest = toastedNotificationIds.values().next().value;
+                if (oldest !== undefined) {
+                  toastedNotificationIds.delete(oldest);
+                }
+              }
+              useWorkspaceStore.getState().pushToast({
+                message: event.title || 'Bạn có thông báo mới',
+                variant: 'info',
+                durationMs: 4000
+              });
+            }
+            return;
+          }
+
           if (event.type === 'presence:update') {
             setRoomPresence(event.roomId, event.users);
             return;
@@ -158,6 +314,7 @@ export function useRealtimeConnection(activePageId: string | null) {
             void queryClient.invalidateQueries({
               queryKey: ['database-item', event.databaseId, event.itemId]
             });
+            void queryClient.invalidateQueries({ queryKey: ['activity'] });
             if (event.type === 'item:upserted') {
               void queryClient.invalidateQueries({ queryKey: ['search'] });
             }
@@ -173,6 +330,22 @@ export function useRealtimeConnection(activePageId: string | null) {
             void queryClient.invalidateQueries({ queryKey: ['database', event.databaseId] });
             void queryClient.invalidateQueries({ queryKey: ['trash'] });
             void queryClient.invalidateQueries({ queryKey: ['search'] });
+            void queryClient.invalidateQueries({ queryKey: ['notifications'] });
+            void queryClient.invalidateQueries({ queryKey: ['activity'] });
+            return;
+          }
+
+          if (event.type === 'database:changed') {
+            if (!(isSameTabUserEvent(event) && event.action === 'bulk_update')) {
+              void queryClient.invalidateQueries({ queryKey: ['database', event.databaseId] });
+              void queryClient.invalidateQueries({ queryKey: ['database-item', event.databaseId] });
+              void queryClient.invalidateQueries({ queryKey: ['activity'] });
+            }
+            if (event.action === 'bulk_delete') {
+              void queryClient.invalidateQueries({ queryKey: ['trash'] });
+              void queryClient.invalidateQueries({ queryKey: ['notifications'] });
+            }
+            void queryClient.invalidateQueries({ queryKey: ['search'] });
             return;
           }
 
@@ -182,8 +355,11 @@ export function useRealtimeConnection(activePageId: string | null) {
             void queryClient.invalidateQueries({ queryKey: ['all-databases'] });
             void queryClient.invalidateQueries({ queryKey: ['database'] });
             void queryClient.invalidateQueries({ queryKey: ['page'] });
+            void queryClient.invalidateQueries({ queryKey: ['favorites'] });
             void queryClient.invalidateQueries({ queryKey: ['trash'] });
             void queryClient.invalidateQueries({ queryKey: ['search'] });
+            void queryClient.invalidateQueries({ queryKey: ['notifications'] });
+            void queryClient.invalidateQueries({ queryKey: ['activity'] });
             return;
           }
 
@@ -193,12 +369,15 @@ export function useRealtimeConnection(activePageId: string | null) {
             }
             void queryClient.invalidateQueries({ queryKey: ['page', event.pageId] });
             void queryClient.invalidateQueries({ queryKey: ['database-item'] });
+            void queryClient.invalidateQueries({ queryKey: ['page-versions', event.pageId] });
+            void queryClient.invalidateQueries({ queryKey: ['activity'] });
             return;
           }
 
           if (event.type === 'comment:created' || event.type === 'comment:updated') {
             void queryClient.invalidateQueries({ queryKey: ['comments', event.pageId] });
             void queryClient.invalidateQueries({ queryKey: ['database'] });
+            void queryClient.invalidateQueries({ queryKey: ['activity'] });
           }
         } catch {
           // Ignore invalid payloads
@@ -209,6 +388,11 @@ export function useRealtimeConnection(activePageId: string | null) {
         if (disposed || wsRef.current !== ws) return;
         wsRef.current = null;
         joinedPageRef.current = null;
+        if (activeSocket === ws) {
+          activeSocket = null;
+          activeJoinedPageRef = null;
+          notifyConnectionSubscribers(false);
+        }
         setWsConnected(false);
         if (ev.code === 1008) {
           if (ev.reason === 'Account deactivated' || ev.reason === 'Session revoked') {
@@ -288,6 +472,11 @@ export function useRealtimeConnection(activePageId: string | null) {
       joinedPageRef.current = null;
       const currentWs = wsRef.current;
       wsRef.current = null;
+      if (currentWs && activeSocket === currentWs) {
+        activeSocket = null;
+        activeJoinedPageRef = null;
+        notifyConnectionSubscribers(false);
+      }
       if (currentWs) {
         currentWs.onopen = null;
         currentWs.onmessage = null;

@@ -18,11 +18,14 @@ from e2e_helpers import (
     ApiClient,
     E2EContext,
     TestCase,
+    add_database_filter_rule,
     assert_no_horizontal_overflow,
     assert_status,
     assert_touch_target_size,
     drag_kanban_card_to_column,
     login_via_ui,
+    select_property_option,
+    set_database_sort,
     trash_row_for_title,
     visible_sidebar,
 )
@@ -66,9 +69,9 @@ def t4_s1_sprint_planning_and_execution_lifecycle(ctx: E2EContext) -> None:
             lambda r: f"/api/v1/databases/{db_id}/items/{t2['id']}" in r.url and r.request.method == "PATCH" and r.status == 200,
             timeout=DEFAULT_TIMEOUT_MS,
         ):
-            page.get_by_label(f"Đổi ưu tiên cho {t2['title']}").select_option("urgent")
-        page.get_by_label("Lọc theo người phụ trách").select_option(admin_id)
-        page.get_by_label("Sắp xếp").select_option("title")
+            select_property_option(page, f"Đổi ưu tiên cho {t2['title']}", "Urgent")
+        add_database_filter_rule(page, "assignee", admin_id)
+        set_database_sort(page, "title", "asc")
         page.get_by_text(t1["title"]).wait_for(timeout=DEFAULT_TIMEOUT_MS)
 
         page.get_by_text(t1["title"]).first.click()
@@ -84,7 +87,7 @@ def t4_s1_sprint_planning_and_execution_lifecycle(ctx: E2EContext) -> None:
             lambda r: f"/api/v1/databases/{db_id}/items/{t1['id']}" in r.url and r.request.method == "PATCH" and r.status == 200,
             timeout=DEFAULT_TIMEOUT_MS,
         ):
-            drawer.get_by_label("Trạng thái").select_option("done")
+            select_property_option(drawer, "Trạng thái", "Done")
         drawer.get_by_text(Selectors.PAGE_SAVE_DONE).wait_for(timeout=DEFAULT_TIMEOUT_MS)
     finally:
         bctx.close()
@@ -241,7 +244,7 @@ def t4_s5_database_views_custom_props_and_vietnamese_discovery(ctx: E2EContext) 
     try:
         page = bctx.new_page()
         page.goto(f"{ctx.web_url}/databases/{db_id}", wait_until="networkidle")
-        page.get_by_label("Lọc theo trạng thái").select_option("in_progress")
+        add_database_filter_rule(page, "status", "in_progress")
         page.get_by_role("tab", name="Bảng chi tiết").click()
         page.get_by_text(task["title"]).wait_for(timeout=DEFAULT_TIMEOUT_MS)
         page.get_by_role("tab", name="Danh sách").click()
@@ -374,7 +377,8 @@ def t4_r06_responsive_database_table_list_and_modal(ctx: E2EContext) -> None:
         p.locator("table").wait_for(timeout=DEFAULT_TIMEOUT_MS)
         assert_no_horizontal_overflow(p, "Database Table")
         p.get_by_role("tab", name="Danh sách").click()
-        p.get_by_role("button", name="Tạo Task mới").click()
+        p.get_by_role("button", name=Selectors.CREATE_TASK_SPLIT_MENU).click()
+        p.get_by_role("menuitem", name="Mở kho mẫu").click()
         p.get_by_role("dialog").wait_for(timeout=DEFAULT_TIMEOUT_MS)
 
     _run_dual_viewport_check(ctx, "r06_table_modal", check_both, check_both)

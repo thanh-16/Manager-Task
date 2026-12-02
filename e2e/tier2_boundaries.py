@@ -16,8 +16,10 @@ from e2e_helpers import (
     WsClient,
     WsClosedError,
     WsHandshakeError,
+    assert_page_version,
     assert_status,
     http_to_ws_url,
+    open_page_actions_menu,
 )
 from e2e_runner import wait_for_http_ready
 
@@ -540,7 +542,8 @@ def t2_06_02_locked_page_edit_move_delete_blocked(ctx: E2EContext) -> None:
         page = bctx.new_page()
         page.goto(f"{ctx.web_url}/pages/{ep_page['id']}", wait_until="networkidle")
         assert page.get_by_label(Selectors.PAGE_TITLE_INPUT).get_attribute("readonly") is not None
-        assert page.get_by_role("button", name="Xóa", exact=True).is_disabled()
+        menu = open_page_actions_menu(page)
+        assert menu.get_by_role("menuitem", name="Xóa", exact=True).is_disabled()
     finally:
         bctx.close()
 
@@ -553,7 +556,7 @@ def t2_06_03_optimistic_concurrency_409_and_ui_recovery(ctx: E2EContext) -> None
     try:
         page = bctx.new_page()
         page.goto(f"{ctx.web_url}/pages/{ep_page['id']}", wait_until="networkidle")
-        page.get_by_text("Phiên bản v1").wait_for(timeout=DEFAULT_TIMEOUT_MS)
+        assert_page_version(page, 1)
 
         # Make browser tab dirty on v1 BEFORE concurrent API edit bumps rowVersion -> v2
         # so multi-tab WS sync protects the local dirty draft and the 600ms debounced autosave hits 409 VERSION_CONFLICT.
@@ -567,7 +570,7 @@ def t2_06_03_optimistic_concurrency_409_and_ui_recovery(ctx: E2EContext) -> None
             page.locator('div[role="alert"]').wait_for(timeout=DEFAULT_TIMEOUT_MS)
 
         page.get_by_role("button", name=Selectors.PAGE_CONFLICT_RELOAD).click()
-        page.get_by_text("Phiên bản v2").wait_for(timeout=DEFAULT_TIMEOUT_MS)
+        assert_page_version(page, 2)
         assert page.get_by_label(Selectors.PAGE_TITLE_INPUT).input_value() == v2_title
     finally:
         bctx.close()
@@ -1019,7 +1022,9 @@ def t2_11_03_unsafe_url_blocked_in_link_popover(ctx: E2EContext) -> None:
         pm.click()
         page.keyboard.type("ClickText")
         page.keyboard.press("Control+a")
-        page.get_by_role("toolbar", name="Thanh định dạng văn bản").get_by_label("Chèn liên kết").click()
+        bubble = page.get_by_role("toolbar", name="Thanh định dạng nổi")
+        bubble.wait_for(timeout=DEFAULT_TIMEOUT_MS)
+        bubble.get_by_label("Chèn liên kết").click()
         page.get_by_placeholder("https://...").fill("javascript:alert(1)")
         page.get_by_role("button", name="Áp dụng").click()
         assert pm.locator('a[href^="javascript:"]').count() == 0

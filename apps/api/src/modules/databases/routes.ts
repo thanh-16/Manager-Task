@@ -1,11 +1,16 @@
-import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, sql, type SQL } from 'drizzle-orm';
+import { and, asc, count, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { Hono, type Context } from 'hono';
 import { type ZodError } from 'zod';
 import {
+  BulkDeleteItemsSchema,
+  BulkUpdateItemsSchema,
   CreateDatabaseItemSchema,
   CreateDatabaseSchema,
   CreatePropertySchema,
   CreateViewSchema,
+  DatabaseViewFiltersQuerySchema,
+  DatabaseViewSortsQuerySchema,
+  ListActivityQuerySchema,
   MoveDatabaseItemSchema,
   UpdateDatabaseItemSchema,
   UpdateDatabaseSchema,
@@ -13,7 +18,9 @@ import {
   UpdateViewSchema,
   compareFractionalKeys,
   extractPlainTextFromTipTap,
+  generateKeyBetween,
   generateNKeysBetween,
+  isKeyNearLimit,
   isSafeLinkUrl,
   markdownToTipTapDoc,
   sanitizeTipTapDoc,
@@ -21,11 +28,13 @@ import {
   type CustomValuesMap,
   type DatabasePropertyConfig,
   type DatabasePropertyType,
+  type DatabaseViewConfig,
   type DatabaseViewFilter,
   type DatabaseViewSort,
   type TipTapDoc
 } from '@teamdesk/shared';
 import {
+  activityLogs,
   comments,
   databaseItemValues,
   databaseItems,
@@ -50,16 +59,49 @@ import { getAuth, requireAuth, requireRole } from '../../middleware/auth.js';
 import { extractClientId } from '../../middleware/errorHandler.js';
 import type { AppDeps, AppEnv, AuthContext } from '../../types.js';
 import {
+  broadcastNotifications,
+  formatActivityLogDto,
+  insertActivityLogs,
+  insertNotifications,
+  isUserSpaceAccessible,
+  lockNotificationsForCascadeDelete,
+  parseQueryWithSchema,
+  toIsoString,
+  truncateText,
+  type ActivityLogInsertInput,
+  type NotificationInsertInput
+} from '../collaboration/service.js';
+import {
   RetrySpaceLockError,
   assertSpaceAccess,
   canAccessSpace,
   canAccessSpaceFilter,
   runDbTransactionWithSpaceRetry
 } from '../spaces/routes.js';
+import {
+  UUID_REGEX,
+  buildFilterConditions,
+  buildMultiSortCursorCondition,
+  buildMultiSortOrderBy,
+  createPropertyResolutionContext,
+  decodeAndValidateMultiSortCursor,
+  encodeMultiSortCursor,
+  isValidCustomDateInput,
+  isValidStrictUtcCursorTimestamp,
+  parseFiltersQueryParam,
+  parseSortsQueryParam,
+  resolveMultiSorts,
+  type MultiSortCursorPayload,
+  type ResolvedSortTerm
+} from './viewQueryEngine.js';
 
 export { RetrySpaceLockError, runDbTransactionWithSpaceRetry };
 
 type DbLike = Pick<AppDeps['db'], 'select'>;
+
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
 
 interface OptionConfig {
   options?: Array<{ key: string; label: string; color: string }>;
@@ -136,81 +178,11 @@ export function assertValidDateOrder(startDate: Date | null, dueDate: Date | nul
   }
 }
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ISO_DATE_PREFIX_REGEX = /^(?!0000)\d{4}-\d{2}-\d{2}(?:[T\s].*)?$/;
-const STRICT_UTC_CURSOR_TIMESTAMP_REGEX =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?Z$/;
 const OPTION_PROPERTY_TYPES = new Set<DatabasePropertyType>(['status', 'select', 'multi_select']);
 
 type SortByField = 'position' | 'title' | 'startDate' | 'dueDate' | 'updatedAt' | 'priority';
 type SortDir = 'asc' | 'desc';
 const ALLOWED_SORT_BY_FIELDS = new Set<SortByField>(['position', 'title', 'startDate', 'dueDate', 'updatedAt', 'priority']);
-
-function isValidStrictUtcCursorTimestamp(value: string): boolean {
-  const match = STRICT_UTC_CURSOR_TIMESTAMP_REGEX.exec(value);
-  if (!match) return false;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const hour = Number(match[4]);
-  const minute = Number(match[5]);
-  const second = Number(match[6]);
-
-  if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31) {
-    return false;
-  }
-  if (hour > 23 || minute > 59 || second > 59) {
-    return false;
-  }
-
-  const parsedMs = Date.parse(value);
-  if (Number.isNaN(parsedMs)) {
-    return false;
-  }
-
-  const calendarCheck = new Date(0);
-  calendarCheck.setUTCFullYear(year, month - 1, day);
-  calendarCheck.setUTCHours(hour, minute, second, 0);
-  return (
-    !Number.isNaN(calendarCheck.getTime()) &&
-    calendarCheck.getUTCFullYear() === year &&
-    calendarCheck.getUTCMonth() === month - 1 &&
-    calendarCheck.getUTCDate() === day &&
-    calendarCheck.getUTCHours() === hour &&
-    calendarCheck.getUTCMinutes() === minute &&
-    calendarCheck.getUTCSeconds() === second
-  );
-}
-
-function isValidCustomDateInput(trimmed: string): Date | null {
-  if (!ISO_DATE_PREFIX_REGEX.test(trimmed)) return null;
-  const prefixMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
-  if (!prefixMatch) return null;
-  const year = Number(prefixMatch[1]);
-  const month = Number(prefixMatch[2]);
-  const day = Number(prefixMatch[3]);
-  if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31) {
-    return null;
-  }
-  const calendarCheck = new Date(0);
-  calendarCheck.setUTCFullYear(year, month - 1, day);
-  calendarCheck.setUTCHours(0, 0, 0, 0);
-  if (
-    calendarCheck.getUTCFullYear() !== year ||
-    calendarCheck.getUTCMonth() !== month - 1 ||
-    calendarCheck.getUTCDate() !== day
-  ) {
-    return null;
-  }
-  const parsedMs = Date.parse(trimmed);
-  if (Number.isNaN(parsedMs)) return null;
-  const parsedDate = new Date(parsedMs);
-  const utcYear = parsedDate.getUTCFullYear();
-  if (Number.isNaN(utcYear) || utcYear < 1 || utcYear > 9999) {
-    return null;
-  }
-  return parsedDate;
-}
 
 async function parseItemBodyWithProtoGuard<T>(
   c: Context,
@@ -830,6 +802,59 @@ async function applyPreparedCustomValues(
   }
 }
 
+async function applyPreparedCustomValuesBatch(
+  tx: AppDeps['db'],
+  itemIds: string[],
+  prepared: { toDeletePropIds: string[]; toUpsert: PreparedItemValueRow[] },
+  now: Date
+): Promise<void> {
+  if (itemIds.length === 0) return;
+
+  if (prepared.toDeletePropIds.length > 0) {
+    await tx
+      .delete(databaseItemValues)
+      .where(
+        and(
+          inArray(databaseItemValues.itemId, itemIds),
+          inArray(databaseItemValues.propertyId, prepared.toDeletePropIds)
+        )
+      );
+  }
+
+  if (prepared.toUpsert.length > 0) {
+    const allRows = itemIds.flatMap((itemId) =>
+      prepared.toUpsert.map((row) => ({
+        itemId,
+        propertyId: row.propertyId,
+        valueText: row.valueText,
+        valueNumber: row.valueNumber,
+        valueBool: row.valueBool,
+        valueDate: row.valueDate,
+        valueJson: row.valueJson,
+        updatedAt: now
+      }))
+    );
+
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < allRows.length; i += CHUNK_SIZE) {
+      await tx
+        .insert(databaseItemValues)
+        .values(allRows.slice(i, i + CHUNK_SIZE))
+        .onConflictDoUpdate({
+          target: [databaseItemValues.itemId, databaseItemValues.propertyId],
+          set: {
+            valueText: sql`excluded.value_text`,
+            valueNumber: sql`excluded.value_number`,
+            valueBool: sql`excluded.value_bool`,
+            valueDate: sql`excluded.value_date`,
+            valueJson: sql`excluded.value_json`,
+            updatedAt: sql`excluded.updated_at`
+          }
+        });
+    }
+  }
+}
+
 export async function loadCustomValuesForItems(db: DbLike, itemIds: string[]): Promise<Map<string, CustomValuesMap>> {
   const result = new Map<string, CustomValuesMap>();
   if (itemIds.length === 0) return result;
@@ -937,6 +962,15 @@ function decodeAndValidateCursor(
   expectedSortBy: SortByField,
   expectedSortDir: SortDir
 ): DatabaseCursorPayload {
+  if (Buffer.byteLength(rawCursor, 'utf8') > 8_192) {
+    throw new AppError({
+      status: 400,
+      title: 'Invalid Cursor',
+      detail: 'Pagination cursor exceeds maximum allowed size.',
+      errorCode: 'INVALID_CURSOR'
+    });
+  }
+
   let parsed: unknown;
   try {
     const decoded = Buffer.from(rawCursor, 'base64url').toString('utf8');
@@ -2080,14 +2114,25 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
       }
 
       // Level 11: Lock comments on linked task pages ORDER BY id ASC FOR UPDATE
+      let lockedCommentIds: string[] = [];
       if (linkedPageIds.length > 0) {
-        await tx
+        const lockedComments = await tx
           .select({ id: comments.id })
           .from(comments)
           .where(inArray(comments.pageId, linkedPageIds))
           .orderBy(asc(comments.id))
           .for('update');
+        lockedCommentIds = lockedComments.map((c) => c.id);
       }
+
+      // Level 14: Pre-lock cascading notifications ORDER BY id ASC FOR UPDATE before ON DELETE CASCADE
+      await lockNotificationsForCascadeDelete(tx, {
+        workspaceId: auth.workspaceId,
+        databaseIds: [databaseId],
+        itemIds: lockedItems.map((i) => i.id),
+        pageIds: linkedPageIds,
+        commentIds: lockedCommentIds
+      });
 
       await tx
         .delete(taskDatabases)
@@ -2099,8 +2144,12 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
           .where(and(inArray(pages.id, linkedPageIds), eq(pages.workspaceId, auth.workspaceId)));
       }
 
-      return { spaceId: existing.spaceId };
+      return { spaceId: existing.spaceId, deletedPageIds: linkedPageIds };
     });
+
+    if (outcome.deletedPageIds.length > 0) {
+      deps.realtime.evictYjsPages?.(outcome.deletedPageIds);
+    }
 
     const scope = await resolveSpaceBroadcastScope(deps.db, auth.workspaceId, outcome.spaceId);
     deps.realtime.broadcastWorkspace(
@@ -2486,15 +2535,35 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
           const filters = Array.isArray(view.filtersJson) ? (view.filtersJson as DatabaseViewFilter[]) : [];
           const sorts = Array.isArray(view.sortsJson) ? (view.sortsJson as DatabaseViewSort[]) : [];
           const visible = Array.isArray(view.visiblePropertyKeys) ? (view.visiblePropertyKeys as string[]) : [];
+          const rawConfig =
+            view.configJson && typeof view.configJson === 'object' && !Array.isArray(view.configJson)
+              ? (view.configJson as DatabaseViewConfig)
+              : {};
 
           const nextFilters = filters.filter((f) => f.propertyKey !== existing.key);
           const nextSorts = sorts.filter((s) => s.propertyKey !== existing.key);
           const nextVisible = visible.filter((k) => k !== existing.key);
+          let configChanged = false;
+          const nextConfig: DatabaseViewConfig = { ...rawConfig };
+          if (rawConfig.columnWidths && Object.prototype.hasOwnProperty.call(rawConfig.columnWidths, existing.key)) {
+            const { [existing.key]: _removed, ...restWidths } = rawConfig.columnWidths;
+            nextConfig.columnWidths = restWidths;
+            configChanged = true;
+          }
+          if (
+            rawConfig.columnCalculations &&
+            Object.prototype.hasOwnProperty.call(rawConfig.columnCalculations, existing.key)
+          ) {
+            const { [existing.key]: _removed, ...restCalcs } = rawConfig.columnCalculations;
+            nextConfig.columnCalculations = restCalcs;
+            configChanged = true;
+          }
 
           if (
             nextFilters.length !== filters.length ||
             nextSorts.length !== sorts.length ||
-            nextVisible.length !== visible.length
+            nextVisible.length !== visible.length ||
+            configChanged
           ) {
             await tx
               .update(databaseViews)
@@ -2502,6 +2571,7 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
                 filtersJson: nextFilters,
                 sortsJson: nextSorts,
                 visiblePropertyKeys: nextVisible,
+                configJson: nextConfig,
                 updatedAt: now
               })
               .where(eq(databaseViews.id, view.id));
@@ -2557,11 +2627,11 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
           errorCode: 'INVALID_GROUP_BY_PROPERTY'
         });
       }
-      if (groupProp.type !== 'status' && groupProp.type !== 'select') {
+      if (groupProp.type !== 'status' && groupProp.type !== 'select' && groupProp.type !== 'person') {
         throw new AppError({
           status: 422,
           title: 'Invalid View Configuration',
-          detail: "groupByPropertyId must reference a 'status' or 'select' property.",
+          detail: "groupByPropertyId must reference a 'status', 'select', or 'person' property.",
           errorCode: 'INVALID_VIEW_CONFIG'
         });
       }
@@ -2581,14 +2651,16 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
       'startDate',
       'due_date',
       'dueDate',
+      'updated_at',
       'updatedAt',
+      'created_at',
       'createdAt'
     ]);
     const validSortKeys = new Set([
       ...validFilterKeys,
       'position'
     ]);
-    const validVisibleKeys = new Set([...propKeys, 'title']);
+    const validVisibleKeys = new Set([...propKeys, 'title', 'start_date']);
 
     if (config.filtersJson) {
       for (const filter of config.filtersJson) {
@@ -2675,6 +2747,7 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
           filtersJson: body.filtersJson,
           sortsJson: body.sortsJson,
           visiblePropertyKeys: body.visiblePropertyKeys,
+          configJson: body.configJson ?? {},
           position
         })
         .returning();
@@ -2745,6 +2818,7 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
       if (body.filtersJson !== undefined) patchSet.filtersJson = body.filtersJson;
       if (body.sortsJson !== undefined) patchSet.sortsJson = body.sortsJson;
       if (body.visiblePropertyKeys !== undefined) patchSet.visiblePropertyKeys = body.visiblePropertyKeys;
+      if (body.configJson !== undefined) patchSet.configJson = body.configJson;
 
       const rows = await tx
         .update(databaseViews)
@@ -2825,11 +2899,56 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
     return c.json({ ok: true, id: viewId });
   });
 
-  // GET /api/v1/databases/:databaseId (Board / Table / List payload + Safe Filter/Sort + Pagination + Batched Custom Values)
+  // GET /api/v1/databases/:databaseId (View Engine: 8-op Core/Custom Filters + Multi-Sort + Keyset Cursor + Legacy Compat)
   router.get('/databases/:databaseId', requireAuth(deps), async (c) => {
     const auth = getAuth(c);
     const databaseId = assertUuid(c.req.param('databaseId'), 'databaseId');
     const database = await requireAccessibleDatabase(deps.db, auth, databaseId);
+
+    const [properties, views] = await Promise.all([
+      deps.db
+        .select()
+        .from(databaseProperties)
+        .where(eq(databaseProperties.databaseId, databaseId))
+        .orderBy(sql`${databaseProperties.position} COLLATE "C" ASC`),
+      deps.db
+        .select()
+        .from(databaseViews)
+        .where(eq(databaseViews.databaseId, databaseId))
+        .orderBy(sql`${databaseViews.position} COLLATE "C" ASC`)
+    ]);
+
+    const rawViewId = c.req.query('viewId')?.trim();
+    let activeView: (typeof views)[number] | undefined;
+    if (rawViewId !== undefined && rawViewId !== '') {
+      const validatedViewId = assertUuid(rawViewId, 'viewId');
+      activeView = views.find((v) => v.id === validatedViewId);
+      if (!activeView) {
+        throw new AppError({
+          status: 404,
+          title: 'View Not Found',
+          detail: 'Database view does not exist in this database.',
+          errorCode: 'VIEW_NOT_FOUND'
+        });
+      }
+    }
+
+    for (const [paramName, rawVal] of [
+      ['status', c.req.query('status')],
+      ['statusKey', c.req.query('statusKey')],
+      ['priority', c.req.query('priority')],
+      ['priorityKey', c.req.query('priorityKey')],
+      ['q', c.req.query('q')]
+    ] as const) {
+      if (rawVal !== undefined && rawVal.includes('\u0000')) {
+        throw new AppError({
+          status: 400,
+          title: 'Invalid Query Parameter',
+          detail: `Parameter '${paramName}' must not contain NUL bytes.`,
+          errorCode: 'INVALID_QUERY_PARAM'
+        });
+      }
+    }
 
     const statusFilter = c.req.query('status')?.trim() || c.req.query('statusKey')?.trim();
     const priorityFilter = c.req.query('priority')?.trim() || c.req.query('priorityKey')?.trim();
@@ -2894,28 +3013,53 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
       offset = Math.min(100_000, Math.max(0, Number(rawOffset)));
     }
 
+    const propCtx = createPropertyResolutionContext(properties);
+
+    // Explicit ?filters=... overrides saved view's filtersJson; omitted falls back to activeView.filtersJson
+    const rawFiltersParam = c.req.query('filters');
+    let viewFilterConditions: SQL[] = [];
+    if (rawFiltersParam !== undefined) {
+      const parsedFilters = parseFiltersQueryParam(rawFiltersParam);
+      viewFilterConditions = buildFilterConditions(parsedFilters, propCtx, { strict: true });
+    } else if (activeView && Array.isArray(activeView.filtersJson) && activeView.filtersJson.length > 0) {
+      const parsedSavedFilters = DatabaseViewFiltersQuerySchema.safeParse(activeView.filtersJson);
+      if (parsedSavedFilters.success) {
+        viewFilterConditions = buildFilterConditions(parsedSavedFilters.data, propCtx, { strict: false });
+      }
+    }
+
+    // Explicit ?sorts=... overrides saved view sorts; explicit ?sortBy/?sortDir overrides saved view sorts
+    const rawSortsParam = c.req.query('sorts');
+    let resolvedMultiSorts: ResolvedSortTerm[] = [];
+    if (rawSortsParam !== undefined) {
+      const parsedSorts = parseSortsQueryParam(rawSortsParam);
+      resolvedMultiSorts = resolveMultiSorts(parsedSorts, propCtx, { strict: true });
+    } else if (rawSortByParam === undefined && rawSortDirParam === undefined) {
+      if (activeView && Array.isArray(activeView.sortsJson) && activeView.sortsJson.length > 0) {
+        const parsedSavedSorts = DatabaseViewSortsQuerySchema.safeParse(activeView.sortsJson);
+        if (parsedSavedSorts.success) {
+          resolvedMultiSorts = resolveMultiSorts(parsedSavedSorts.data, propCtx, { strict: false });
+        }
+      }
+    }
+
+    const isMultiSort = resolvedMultiSorts.length > 0;
+
     const rawCursor = c.req.query('cursor')?.trim();
-    const decodedCursor = rawCursor ? decodeAndValidateCursor(rawCursor, sortBy, sortDir) : null;
+    let decodedLegacyCursor: DatabaseCursorPayload | null = null;
+    let decodedMultiCursor: MultiSortCursorPayload | null = null;
+    if (rawCursor) {
+      if (isMultiSort) {
+        decodedMultiCursor = decodeAndValidateMultiSortCursor(rawCursor, resolvedMultiSorts);
+      } else {
+        decodedLegacyCursor = decodeAndValidateCursor(rawCursor, sortBy, sortDir);
+      }
+    }
+    const hasActiveCursor = decodedLegacyCursor !== null || decodedMultiCursor !== null;
 
-    const [properties, views] = await Promise.all([
-      deps.db
-        .select()
-        .from(databaseProperties)
-        .where(eq(databaseProperties.databaseId, databaseId))
-        .orderBy(sql`${databaseProperties.position} COLLATE "C" ASC`),
-      deps.db
-        .select()
-        .from(databaseViews)
-        .where(eq(databaseViews.databaseId, databaseId))
-        .orderBy(sql`${databaseViews.position} COLLATE "C" ASC`)
-    ]);
+    const priorityOptionKeys = propCtx.priorityOptionKeys;
 
-    const priorityProp = properties.find((p) => p.key === 'priority');
-    const priorityOptionKeys = (
-      (priorityProp?.configJson as OptionConfig | undefined)?.options ?? DEFAULT_PRIORITY_OPTIONS
-    ).map((o) => o.key);
-
-    const baseConditions = [
+    const baseConditions: SQL[] = [
       eq(databaseItems.databaseId, databaseId),
       isNull(databaseItems.deletedAt),
       isNull(pages.deletedAt)
@@ -2938,37 +3082,47 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
         sql`(public.immutable_unaccent(${pages.title}) ILIKE ${pattern} ESCAPE '\\' OR public.immutable_unaccent(${pages.plainText}) ILIKE ${pattern} ESCAPE '\\')`
       );
     }
+    if (viewFilterConditions.length > 0) {
+      baseConditions.push(...viewFilterConditions);
+    }
 
-    const queryConditions = decodedCursor
-      ? [...baseConditions, buildCursorCondition(decodedCursor, priorityOptionKeys)]
-      : baseConditions;
+    const queryConditions: SQL[] = [...baseConditions];
+    if (decodedMultiCursor) {
+      queryConditions.push(buildMultiSortCursorCondition(decodedMultiCursor, resolvedMultiSorts));
+    } else if (decodedLegacyCursor) {
+      queryConditions.push(buildCursorCondition(decodedLegacyCursor, priorityOptionKeys));
+    }
 
-    // Strict allow-listed ORDER BY with deterministic id tie-breaker
-    const primaryOrder = (() => {
-      switch (sortBy) {
-        case 'title':
-          return sortDir === 'desc' ? desc(pages.title) : asc(pages.title);
-        case 'startDate':
-          return sortDir === 'desc'
-            ? sql`${databaseItems.startDate} DESC NULLS LAST`
-            : sql`${databaseItems.startDate} ASC NULLS LAST`;
-        case 'dueDate':
-          return sortDir === 'desc'
-            ? sql`${databaseItems.dueDate} DESC NULLS LAST`
-            : sql`${databaseItems.dueDate} ASC NULLS LAST`;
-        case 'updatedAt':
-          return sortDir === 'desc' ? desc(databaseItems.updatedAt) : asc(databaseItems.updatedAt);
-        case 'priority': {
-          const rankExpr = buildPriorityRankSql(priorityOptionKeys);
-          return sortDir === 'desc' ? sql`(${rankExpr}) DESC` : sql`(${rankExpr}) ASC`;
-        }
-        default:
-          return sortDir === 'desc'
-            ? sql`${databaseItems.position} COLLATE "C" DESC`
-            : sql`${databaseItems.position} COLLATE "C" ASC`;
-      }
-    })();
-    const tieBreakerOrder = sortDir === 'desc' ? desc(databaseItems.id) : asc(databaseItems.id);
+    const orderByClauses: SQL[] = isMultiSort
+      ? buildMultiSortOrderBy(resolvedMultiSorts)
+      : (() => {
+          const primaryOrder = (() => {
+            switch (sortBy) {
+              case 'title':
+                return sortDir === 'desc' ? desc(pages.title) : asc(pages.title);
+              case 'startDate':
+                return sortDir === 'desc'
+                  ? sql`${databaseItems.startDate} DESC NULLS LAST`
+                  : sql`${databaseItems.startDate} ASC NULLS LAST`;
+              case 'dueDate':
+                return sortDir === 'desc'
+                  ? sql`${databaseItems.dueDate} DESC NULLS LAST`
+                  : sql`${databaseItems.dueDate} ASC NULLS LAST`;
+              case 'updatedAt':
+                return sortDir === 'desc' ? desc(databaseItems.updatedAt) : asc(databaseItems.updatedAt);
+              case 'priority': {
+                const rankExpr = buildPriorityRankSql(priorityOptionKeys);
+                return sortDir === 'desc' ? sql`(${rankExpr}) DESC` : sql`(${rankExpr}) ASC`;
+              }
+              default:
+                return sortDir === 'desc'
+                  ? sql`${databaseItems.position} COLLATE "C" DESC`
+                  : sql`${databaseItems.position} COLLATE "C" ASC`;
+            }
+          })();
+          const tieBreakerOrder = sortDir === 'desc' ? desc(databaseItems.id) : asc(databaseItems.id);
+          return [primaryOrder, tieBreakerOrder];
+        })();
 
     const itemsQuery = deps.db
       .select({
@@ -2992,13 +3146,19 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
         rowVersion: databaseItems.rowVersion,
         createdAt: databaseItems.createdAt,
         updatedAt: databaseItems.updatedAt,
-        updatedAtCursor: sql<string>`to_char(${databaseItems.updatedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`
+        updatedAtCursor: sql<string>`to_char(${databaseItems.updatedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+        sortCursorValues: isMultiSort
+          ? sql<Array<string | number | boolean | null> | null>`jsonb_build_array(${sql.join(
+              resolvedMultiSorts.map((s) => s.cursorSelectExpr),
+              sql`, `
+            )})`
+          : sql<Array<string | number | boolean | null> | null>`NULL`
       })
       .from(databaseItems)
       .innerJoin(pages, eq(pages.id, databaseItems.pageId))
       .leftJoin(users, eq(users.id, databaseItems.assigneeId))
       .where(and(...queryConditions))
-      .orderBy(primaryOrder, tieBreakerOrder)
+      .orderBy(...orderByClauses)
       .limit(limit + 1);
 
     const [totalRows, rawItems] = await Promise.all([
@@ -3007,14 +3167,18 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
         .from(databaseItems)
         .innerJoin(pages, eq(pages.id, databaseItems.pageId))
         .where(and(...baseConditions)),
-      decodedCursor ? itemsQuery : itemsQuery.offset(offset)
+      hasActiveCursor ? itemsQuery : itemsQuery.offset(offset)
     ]);
 
     const total = totalRows[0]?.total ?? 0;
     const hasMore = rawItems.length > limit;
     const pageItems = hasMore ? rawItems.slice(0, limit) : rawItems;
     const nextCursor =
-      hasMore && pageItems.length > 0 ? encodeCursor(pageItems[pageItems.length - 1]!, sortBy, sortDir) : null;
+      hasMore && pageItems.length > 0
+        ? isMultiSort
+          ? encodeMultiSortCursor(pageItems[pageItems.length - 1]!, resolvedMultiSorts)
+          : encodeCursor(pageItems[pageItems.length - 1]!, sortBy, sortDir)
+        : null;
 
     const pageIds = pageItems.map((i) => i.pageId);
     const itemIds = pageItems.map((i) => i.id);
@@ -3070,7 +3234,7 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
       items,
       total,
       limit,
-      offset: decodedCursor ? 0 : offset,
+      offset: hasActiveCursor ? 0 : offset,
       nextCursor,
       hasMore
     });
@@ -3174,7 +3338,59 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
       await applyPreparedCustomValues(tx as unknown as AppDeps['db'], item.id, preparedCustom);
       const summary = await loadFormattedItemSummary(tx, databaseId, item.id);
 
-      return { itemId: item.id, spaceId: database.spaceId, summary: summary!, contentJson: page.contentJson };
+      await insertActivityLogs(tx, [
+        {
+          workspaceId: auth.workspaceId,
+          actorUserId: auth.userId,
+          entityType: 'database_item',
+          pageId: page.id,
+          databaseId,
+          itemId: item.id,
+          action: 'task_created',
+          summary: `${auth.displayName} đã tạo công việc "${truncateText(page.title, 90)}"`,
+          detailsJson: {
+            title: page.title,
+            statusKey: item.statusKey,
+            priorityKey: item.priorityKey,
+            assigneeId: item.assigneeId,
+            startDate: toIsoString(item.startDate),
+            dueDate: toIsoString(item.dueDate)
+          }
+        }
+      ]);
+
+      let createdNotifications: Awaited<ReturnType<typeof insertNotifications>> = [];
+      if (item.assigneeId && item.assigneeId !== auth.userId) {
+        const assigneeCanAccess = await isUserSpaceAccessible(tx, {
+          workspaceId: auth.workspaceId,
+          spaceId: database.spaceId,
+          userId: item.assigneeId
+        });
+        if (assigneeCanAccess) {
+          createdNotifications = await insertNotifications(tx, [
+            {
+              workspaceId: auth.workspaceId,
+              recipientUserId: item.assigneeId,
+              actorUserId: auth.userId,
+              type: 'task_assigned',
+              title: `${auth.displayName} đã giao công việc "${truncateText(page.title, 180)}" cho bạn`,
+              body: `Trong ${truncateText(database.name, 80)} (${item.statusKey})`,
+              pageId: page.id,
+              databaseId,
+              itemId: item.id,
+              dedupeKey: `task_assigned:${item.id}:v${item.rowVersion}:${item.assigneeId}`
+            }
+          ]);
+        }
+      }
+
+      return {
+        itemId: item.id,
+        spaceId: database.spaceId,
+        summary: summary!,
+        contentJson: page.contentJson,
+        createdNotifications
+      };
     });
 
     const clientId = extractClientId(c);
@@ -3192,6 +3408,7 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
       },
       scope
     );
+    broadcastNotifications(deps.realtime, created.createdNotifications);
 
     return c.json(
       {
@@ -3203,6 +3420,654 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
       201
     );
   });
+
+  // POST /api/v1/databases/:databaseId/items/bulk-update (Atomic DAG-Safe Batch Update Skipping Locked Pages)
+  router.post(
+    '/databases/:databaseId/items/bulk-update',
+    requireAuth(deps),
+    requireRole('admin', 'member'),
+    async (c) => {
+      const auth = getAuth(c);
+      const databaseId = assertUuid(c.req.param('databaseId'), 'databaseId');
+      const body = await parseItemBodyWithProtoGuard(c, BulkUpdateItemsSchema);
+      const parsedStartDate = parseValidIsoTimestamp(body.startDate, 'startDate');
+      const parsedDueDate = parseValidDueDate(body.dueDate);
+      assertValidDateOrder(parsedStartDate ?? null, parsedDueDate ?? null);
+
+      const uniqueItemIds = [...new Set(body.itemIds)];
+      const uniqueItemIdSet = new Set(uniqueItemIds);
+      const now = new Date();
+      const clientId = extractClientId(c);
+      let lockTargetColForRebalance = false;
+
+      const result = await runDbTransactionWithSpaceRetry(deps.db, async (tx) => {
+        // Level 3: Sorted kanban-col advisory locks when statusKey is supplied
+        let lockedStatusSet: string[] | null = null;
+        if (body.statusKey !== undefined) {
+          const peekRows = await tx
+            .select({ statusKey: databaseItems.statusKey })
+            .from(databaseItems)
+            .where(
+              and(
+                inArray(databaseItems.id, uniqueItemIds),
+                eq(databaseItems.databaseId, databaseId),
+                isNull(databaseItems.deletedAt)
+              )
+            );
+          const colKeys = [...new Set([...peekRows.map((r) => r.statusKey), body.statusKey])].sort();
+          lockedStatusSet = colKeys;
+          for (const colKey of colKeys) {
+            await tx.execute(
+              sql`SELECT pg_advisory_xact_lock(hashtextextended(${`kanban-col:${databaseId}:${colKey}`}, 0))`
+            );
+          }
+        }
+
+        // Levels 6-7: spaces FOR SHARE -> task_databases FOR SHARE
+        const database = await requireAccessibleDatabase(tx, auth, databaseId, { forShare: true });
+
+        // Level 8: database_properties FOR SHARE + deterministic validation before touching items
+        if (body.statusKey !== undefined || body.priorityKey !== undefined || body.customValues !== undefined) {
+          await tx
+            .select({ id: databaseProperties.id })
+            .from(databaseProperties)
+            .where(eq(databaseProperties.databaseId, databaseId))
+            .orderBy(asc(databaseProperties.id))
+            .for('share');
+        }
+        await validateItemStatusAndPriority(tx, databaseId, body.statusKey, body.priorityKey, { lockForShare: false });
+        await validateAssigneeInWorkspace(tx, auth.workspaceId, body.assigneeId);
+        const preparedCustom = await validateAndPrepareCustomValues(tx, {
+          workspaceId: auth.workspaceId,
+          databaseId,
+          customValues: body.customValues,
+          lockForShare: false
+        });
+
+        // Pre-check target column tail position before Level 9 lock to avoid AB-BA deadlocks if rebalance is required
+        if (body.statusKey !== undefined && !lockTargetColForRebalance) {
+          const peekTail = await tx
+            .select({ position: databaseItems.position })
+            .from(databaseItems)
+            .innerJoin(pages, eq(pages.id, databaseItems.pageId))
+            .where(
+              and(
+                eq(databaseItems.databaseId, databaseId),
+                eq(databaseItems.statusKey, body.statusKey),
+                isNull(databaseItems.deletedAt),
+                isNull(pages.deletedAt)
+              )
+            )
+            .orderBy(sql`${databaseItems.position} COLLATE "C" DESC`)
+            .limit(1);
+          if (isKeyNearLimit(peekTail[0]?.position ?? null)) {
+            lockTargetColForRebalance = true;
+          }
+        }
+
+        // Level 9: Lock database_items strictly in ORDER BY id ASC FOR UPDATE
+        const lockedItemRows =
+          body.statusKey !== undefined && lockTargetColForRebalance
+            ? await tx
+                .select({
+                  id: databaseItems.id,
+                  pageId: databaseItems.pageId,
+                  statusKey: databaseItems.statusKey,
+                  priorityKey: databaseItems.priorityKey,
+                  assigneeId: databaseItems.assigneeId,
+                  position: databaseItems.position,
+                  startDate: databaseItems.startDate,
+                  dueDate: databaseItems.dueDate,
+                  rowVersion: databaseItems.rowVersion
+                })
+                .from(databaseItems)
+                .where(
+                  and(
+                    eq(databaseItems.databaseId, databaseId),
+                    isNull(databaseItems.deletedAt),
+                    or(inArray(databaseItems.id, uniqueItemIds), eq(databaseItems.statusKey, body.statusKey))
+                  )
+                )
+                .orderBy(asc(databaseItems.id))
+                .for('update')
+            : await tx
+                .select({
+                  id: databaseItems.id,
+                  pageId: databaseItems.pageId,
+                  statusKey: databaseItems.statusKey,
+                  priorityKey: databaseItems.priorityKey,
+                  assigneeId: databaseItems.assigneeId,
+                  position: databaseItems.position,
+                  startDate: databaseItems.startDate,
+                  dueDate: databaseItems.dueDate,
+                  rowVersion: databaseItems.rowVersion
+                })
+                .from(databaseItems)
+                .where(
+                  and(
+                    inArray(databaseItems.id, uniqueItemIds),
+                    eq(databaseItems.databaseId, databaseId),
+                    isNull(databaseItems.deletedAt)
+                  )
+                )
+                .orderBy(asc(databaseItems.id))
+                .for('update');
+
+        const lockedItems = lockedItemRows.filter((row) => uniqueItemIdSet.has(row.id));
+
+        // Retry if any target item changed status concurrently before Level 3 advisory locks took effect
+        if (lockedStatusSet !== null && lockedItems.some((item) => !lockedStatusSet!.includes(item.statusKey))) {
+          throw new RetrySpaceLockError();
+        }
+
+        const candidatePageIds = [...new Set(lockedItems.map((i) => i.pageId))];
+        if (candidatePageIds.length === 0) {
+          return {
+            spaceId: database.spaceId,
+            updatedIds: [] as string[],
+            skippedLockedIds: [] as string[],
+            createdNotifications: [] as Awaited<ReturnType<typeof insertNotifications>>
+          };
+        }
+
+        // Unlocked pages peek + Level 9 tail position computation STRICTLY BEFORE Level 10 pages FOR UPDATE
+        const peekPages = await tx
+          .select({ id: pages.id, isLocked: pages.isLocked })
+          .from(pages)
+          .where(
+            and(
+              inArray(pages.id, candidatePageIds),
+              eq(pages.workspaceId, auth.workspaceId),
+              isNull(pages.deletedAt)
+            )
+          );
+        const peekPageMap = new Map(peekPages.map((p) => [p.id, p]));
+        const peekUnlockedItems = lockedItems.filter((item) => {
+          const p = peekPageMap.get(item.pageId);
+          return p !== undefined && !p.isLocked;
+        });
+
+        for (const item of peekUnlockedItems) {
+          const nextStartDate = body.startDate !== undefined ? (parsedStartDate ?? null) : item.startDate;
+          const nextDueDate = body.dueDate !== undefined ? (parsedDueDate ?? null) : item.dueDate;
+          assertValidDateOrder(nextStartDate, nextDueDate);
+        }
+
+        const newPositionByItemId = new Map<string, string>();
+        if (body.statusKey !== undefined) {
+          const itemsChangingStatus = peekUnlockedItems
+            .filter((item) => item.statusKey !== body.statusKey)
+            .sort((a, b) => compareFractionalKeys(a.position, b.position) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+          if (itemsChangingStatus.length > 0) {
+            const movingIds = itemsChangingStatus.map((item) => item.id);
+            const lastInTargetCol = await tx
+              .select({ position: databaseItems.position })
+              .from(databaseItems)
+              .innerJoin(pages, eq(pages.id, databaseItems.pageId))
+              .where(
+                and(
+                  eq(databaseItems.databaseId, databaseId),
+                  eq(databaseItems.statusKey, body.statusKey),
+                  isNull(databaseItems.deletedAt),
+                  isNull(pages.deletedAt),
+                  notInArray(databaseItems.id, movingIds)
+                )
+              )
+              .orderBy(sql`${databaseItems.position} COLLATE "C" DESC`)
+              .limit(1);
+
+            const lastPos = lastInTargetCol[0]?.position ?? null;
+            let generatedPositions: string[] | null = null;
+
+            if (!isKeyNearLimit(lastPos)) {
+              try {
+                const candidateList: string[] = [];
+                let cursorPos: string | null = lastPos;
+                let nearLimit = false;
+                for (let i = 0; i < itemsChangingStatus.length; i++) {
+                  cursorPos = generateKeyBetween(cursorPos, null);
+                  if (isKeyNearLimit(cursorPos)) {
+                    nearLimit = true;
+                    break;
+                  }
+                  candidateList.push(cursorPos);
+                }
+                if (!nearLimit) {
+                  generatedPositions = candidateList;
+                }
+              } catch (err) {
+                if (!(err instanceof RangeError)) {
+                  throw err;
+                }
+              }
+            }
+
+            if (generatedPositions === null) {
+              if (!lockTargetColForRebalance) {
+                lockTargetColForRebalance = true;
+                throw new RetrySpaceLockError();
+              }
+              generatedPositions = await generateNTailPositionsWithRebalance({
+                tx,
+                table: 'database_items',
+                lastPosition: lastPos,
+                count: itemsChangingStatus.length,
+                loadOrderedSiblings: () =>
+                  tx
+                    .select({ id: databaseItems.id })
+                    .from(databaseItems)
+                    .innerJoin(pages, eq(pages.id, databaseItems.pageId))
+                    .where(
+                      and(
+                        eq(databaseItems.databaseId, databaseId),
+                        eq(databaseItems.statusKey, body.statusKey!),
+                        isNull(databaseItems.deletedAt),
+                        isNull(pages.deletedAt),
+                        notInArray(databaseItems.id, movingIds)
+                      )
+                    )
+                    .orderBy(sql`${databaseItems.position} COLLATE "C" ASC`, asc(databaseItems.id))
+              });
+            }
+
+            for (let i = 0; i < itemsChangingStatus.length; i++) {
+              newPositionByItemId.set(itemsChangingStatus[i]!.id, generatedPositions[i]!);
+            }
+          }
+        }
+
+        // Level 10: Lock candidate pages strictly in ORDER BY id ASC FOR UPDATE
+        const lockedPages = await tx
+          .select({ id: pages.id, title: pages.title, isLocked: pages.isLocked })
+          .from(pages)
+          .where(
+            and(
+              inArray(pages.id, candidatePageIds),
+              eq(pages.workspaceId, auth.workspaceId),
+              isNull(pages.deletedAt)
+            )
+          )
+          .orderBy(asc(pages.id))
+          .for('update');
+
+        const lockedPageMap = new Map(lockedPages.map((p) => [p.id, p]));
+        const lockedItemById = new Map(lockedItems.map((i) => [i.id, i]));
+        const unlockedItems: typeof lockedItems = [];
+        const skippedLockedIds: string[] = [];
+
+        for (const id of uniqueItemIds) {
+          const item = lockedItemById.get(id);
+          if (!item) continue;
+          const page = lockedPageMap.get(item.pageId);
+          if (!page) continue;
+          if (page.isLocked) {
+            skippedLockedIds.push(item.id);
+          } else {
+            unlockedItems.push(item);
+          }
+        }
+
+        // Guard against concurrent page unlock between peek and Level 10 FOR UPDATE when statusKey changed
+        if (
+          body.statusKey !== undefined &&
+          unlockedItems.some((item) => item.statusKey !== body.statusKey && !newPositionByItemId.has(item.id))
+        ) {
+          throw new RetrySpaceLockError();
+        }
+
+        // Authoritative merged startDate <= dueDate check on every unlocked item (rolls back atomically on failure)
+        for (const item of unlockedItems) {
+          const nextStartDate = body.startDate !== undefined ? (parsedStartDate ?? null) : item.startDate;
+          const nextDueDate = body.dueDate !== undefined ? (parsedDueDate ?? null) : item.dueDate;
+          assertValidDateOrder(nextStartDate, nextDueDate);
+        }
+
+        const updatedIds = unlockedItems.map((i) => i.id);
+        if (updatedIds.length > 0) {
+          const commonPatch: Record<string, unknown> = {
+            rowVersion: sql`${databaseItems.rowVersion} + 1`,
+            updatedAt: now
+          };
+          if (body.statusKey !== undefined) commonPatch.statusKey = body.statusKey;
+          if (body.priorityKey !== undefined) commonPatch.priorityKey = body.priorityKey;
+          if (body.assigneeId !== undefined) commonPatch.assigneeId = body.assigneeId;
+          if (body.startDate !== undefined) commonPatch.startDate = parsedStartDate ?? null;
+          if (body.dueDate !== undefined) commonPatch.dueDate = parsedDueDate ?? null;
+
+          await tx
+            .update(databaseItems)
+            .set(commonPatch)
+            .where(
+              and(
+                inArray(databaseItems.id, updatedIds),
+                eq(databaseItems.databaseId, databaseId),
+                isNull(databaseItems.deletedAt)
+              )
+            );
+
+          if (body.statusKey !== undefined) {
+            const posUpdates = unlockedItems
+              .filter((item) => newPositionByItemId.has(item.id))
+              .map((item) => ({ id: item.id, position: newPositionByItemId.get(item.id)! }));
+
+            if (posUpdates.length > 0) {
+              const valueRows = posUpdates.map((u) => sql`(${u.id}::uuid, ${u.position}::varchar)`);
+              await tx.execute(sql`
+                UPDATE database_items AS t
+                SET position = v.pos
+                FROM (VALUES ${sql.join(valueRows, sql`, `)}) AS v(id, pos)
+                WHERE t.id = v.id
+                  AND t.database_id = ${databaseId}::uuid
+                  AND t.deleted_at IS NULL
+              `);
+            }
+          }
+
+          const beforeCustomMap =
+            body.customValues !== undefined ? await loadCustomValuesForItems(tx, updatedIds) : null;
+
+          await applyPreparedCustomValuesBatch(tx as unknown as AppDeps['db'], updatedIds, preparedCustom, now);
+
+          const afterCustomMap =
+            body.customValues !== undefined ? await loadCustomValuesForItems(tx, updatedIds) : null;
+
+          const activityEntries: ActivityLogInsertInput[] = [];
+          for (const item of unlockedItems) {
+            const fields: string[] = [];
+            const changes: Record<string, { from: unknown; to: unknown }> = {};
+
+            if (body.statusKey !== undefined && item.statusKey !== body.statusKey) {
+              fields.push('statusKey');
+              changes.statusKey = { from: item.statusKey, to: body.statusKey };
+            }
+            if (body.priorityKey !== undefined && item.priorityKey !== body.priorityKey) {
+              fields.push('priorityKey');
+              changes.priorityKey = { from: item.priorityKey, to: body.priorityKey };
+            }
+            if (body.assigneeId !== undefined && item.assigneeId !== body.assigneeId) {
+              fields.push('assigneeId');
+              changes.assigneeId = { from: item.assigneeId, to: body.assigneeId };
+            }
+            if (body.startDate !== undefined) {
+              const fromIso = toIsoString(item.startDate);
+              const toIso = toIsoString(parsedStartDate ?? null);
+              if (fromIso !== toIso) {
+                fields.push('startDate');
+                changes.startDate = { from: fromIso, to: toIso };
+              }
+            }
+            if (body.dueDate !== undefined) {
+              const fromIso = toIsoString(item.dueDate);
+              const toIso = toIsoString(parsedDueDate ?? null);
+              if (fromIso !== toIso) {
+                fields.push('dueDate');
+                changes.dueDate = { from: fromIso, to: toIso };
+              }
+            }
+            if (body.customValues !== undefined && beforeCustomMap && afterCustomMap) {
+              const beforeVals = beforeCustomMap.get(item.id) ?? {};
+              const afterVals = afterCustomMap.get(item.id) ?? {};
+              const customFrom: Record<string, unknown> = {};
+              const customTo: Record<string, unknown> = {};
+              for (const key of Object.keys(body.customValues)) {
+                if (!jsonValuesEqual(beforeVals[key], afterVals[key])) {
+                  customFrom[key] = beforeVals[key] ?? null;
+                  customTo[key] = afterVals[key] ?? null;
+                }
+              }
+              if (Object.keys(customTo).length > 0) {
+                fields.push('customValues');
+                changes.customValues = { from: customFrom, to: customTo };
+              }
+            }
+
+            if (fields.length > 0) {
+              const pageTitle = lockedPageMap.get(item.pageId)?.title ?? 'Untitled';
+              activityEntries.push({
+                workspaceId: auth.workspaceId,
+                actorUserId: auth.userId,
+                entityType: 'database_item',
+                pageId: item.pageId,
+                databaseId,
+                itemId: item.id,
+                action: 'task_updated',
+                summary: `${auth.displayName} đã cập nhật hàng loạt công việc "${truncateText(pageTitle, 80)}"`,
+                detailsJson: { bulk: true, fields, changes },
+                createdAt: now
+              });
+            }
+          }
+          await insertActivityLogs(tx, activityEntries);
+
+          let createdNotifications: Awaited<ReturnType<typeof insertNotifications>> = [];
+          if (body.assigneeId !== undefined && body.assigneeId !== null && body.assigneeId !== auth.userId) {
+            const assigneeCanAccess = await isUserSpaceAccessible(tx, {
+              workspaceId: auth.workspaceId,
+              spaceId: database.spaceId,
+              userId: body.assigneeId
+            });
+            if (assigneeCanAccess) {
+              const notifyInputs: NotificationInsertInput[] = unlockedItems
+                .filter((item) => item.assigneeId !== body.assigneeId)
+                .map((item) => {
+                  const pageTitle = lockedPageMap.get(item.pageId)?.title ?? 'Untitled';
+                  return {
+                    workspaceId: auth.workspaceId,
+                    recipientUserId: body.assigneeId!,
+                    actorUserId: auth.userId,
+                    type: 'task_assigned',
+                    title: `${auth.displayName} đã giao công việc "${truncateText(pageTitle, 180)}" cho bạn`,
+                    body: `Trong ${truncateText(database.name, 80)}`,
+                    pageId: item.pageId,
+                    databaseId,
+                    itemId: item.id,
+                    dedupeKey: `task_assigned:${item.id}:v${item.rowVersion + 1}:${body.assigneeId}`,
+                    createdAt: now
+                  };
+                });
+              createdNotifications = await insertNotifications(tx, notifyInputs);
+            }
+          }
+
+          return { spaceId: database.spaceId, updatedIds, skippedLockedIds, createdNotifications };
+        }
+
+        return {
+          spaceId: database.spaceId,
+          updatedIds,
+          skippedLockedIds,
+          createdNotifications: [] as Awaited<ReturnType<typeof insertNotifications>>
+        };
+      });
+
+      if (result.updatedIds.length > 0) {
+        const scope = await resolveSpaceBroadcastScope(deps.db, auth.workspaceId, result.spaceId);
+        deps.realtime.broadcastWorkspace(
+          auth.workspaceId,
+          {
+            type: 'database:changed',
+            workspaceId: auth.workspaceId,
+            spaceId: result.spaceId,
+            databaseId,
+            action: 'bulk_update',
+            itemIds: result.updatedIds,
+            actorId: auth.userId,
+            source: 'user',
+            clientId
+          },
+          scope
+        );
+      }
+      broadcastNotifications(deps.realtime, result.createdNotifications);
+
+      return c.json({
+        updatedIds: result.updatedIds,
+        skippedLockedIds: result.skippedLockedIds
+      });
+    }
+  );
+
+  // POST /api/v1/databases/:databaseId/items/bulk-delete (Atomic DAG-Safe Batch Soft-Delete Skipping Locked Pages)
+  router.post(
+    '/databases/:databaseId/items/bulk-delete',
+    requireAuth(deps),
+    requireRole('admin', 'member'),
+    async (c) => {
+      const auth = getAuth(c);
+      const databaseId = assertUuid(c.req.param('databaseId'), 'databaseId');
+      const body = await parseJsonBody(c, BulkDeleteItemsSchema);
+      const uniqueItemIds = [...new Set(body.itemIds)];
+      const now = new Date();
+      const clientId = extractClientId(c);
+
+      const result = await runDbTransactionWithSpaceRetry(deps.db, async (tx) => {
+        // Levels 6-7: spaces FOR SHARE -> task_databases FOR SHARE
+        const database = await requireAccessibleDatabase(tx, auth, databaseId, { forShare: true });
+
+        // Level 9: Lock database_items strictly in ORDER BY id ASC FOR UPDATE
+        const lockedItems = await tx
+          .select({ id: databaseItems.id, pageId: databaseItems.pageId })
+          .from(databaseItems)
+          .where(
+            and(
+              inArray(databaseItems.id, uniqueItemIds),
+              eq(databaseItems.databaseId, databaseId),
+              isNull(databaseItems.deletedAt)
+            )
+          )
+          .orderBy(asc(databaseItems.id))
+          .for('update');
+
+        const candidatePageIds = [...new Set(lockedItems.map((i) => i.pageId))];
+        if (candidatePageIds.length === 0) {
+          return {
+            spaceId: database.spaceId,
+            deletedIds: [] as string[],
+            deletedPageIds: [] as string[],
+            skippedLockedIds: [] as string[]
+          };
+        }
+
+        // Level 10: Lock backing pages strictly in ORDER BY id ASC FOR UPDATE
+        const lockedPages = await tx
+          .select({ id: pages.id, title: pages.title, isLocked: pages.isLocked })
+          .from(pages)
+          .where(
+            and(
+              inArray(pages.id, candidatePageIds),
+              eq(pages.workspaceId, auth.workspaceId),
+              isNull(pages.deletedAt)
+            )
+          )
+          .orderBy(asc(pages.id))
+          .for('update');
+
+        const lockedPageMap = new Map(lockedPages.map((p) => [p.id, p]));
+        const lockedItemById = new Map(lockedItems.map((i) => [i.id, i]));
+        const deletedIds: string[] = [];
+        const deletedPageIds: string[] = [];
+        const skippedLockedIds: string[] = [];
+        const deletedItemsForActivity: Array<{ itemId: string; pageId: string; title: string }> = [];
+
+        for (const id of uniqueItemIds) {
+          const item = lockedItemById.get(id);
+          if (!item) continue;
+          const page = lockedPageMap.get(item.pageId);
+          if (!page) continue;
+          if (page.isLocked) {
+            skippedLockedIds.push(item.id);
+          } else {
+            deletedIds.push(item.id);
+            deletedPageIds.push(item.pageId);
+            deletedItemsForActivity.push({ itemId: item.id, pageId: item.pageId, title: page.title });
+          }
+        }
+
+        if (deletedIds.length > 0) {
+          await tx
+            .update(databaseItems)
+            .set({ deletedAt: now, updatedAt: now })
+            .where(
+              and(
+                inArray(databaseItems.id, deletedIds),
+                eq(databaseItems.databaseId, databaseId),
+                isNull(databaseItems.deletedAt)
+              )
+            );
+
+          await tx
+            .update(pages)
+            .set({ deletedAt: now, updatedById: auth.userId, updatedAt: now })
+            .where(
+              and(
+                inArray(pages.id, deletedPageIds),
+                eq(pages.workspaceId, auth.workspaceId),
+                eq(pages.isLocked, false),
+                isNull(pages.deletedAt)
+              )
+            );
+
+          await insertActivityLogs(
+            tx,
+            deletedItemsForActivity.map((entry) => ({
+              workspaceId: auth.workspaceId,
+              actorUserId: auth.userId,
+              entityType: 'database_item',
+              pageId: entry.pageId,
+              databaseId,
+              itemId: entry.itemId,
+              action: 'task_deleted',
+              summary: `${auth.displayName} đã xóa công việc "${truncateText(entry.title, 90)}"`,
+              detailsJson: { bulk: true, title: entry.title },
+              createdAt: now
+            }))
+          );
+        }
+
+        return {
+          spaceId: database.spaceId,
+          deletedIds,
+          deletedPageIds,
+          skippedLockedIds
+        };
+      });
+
+      if (result.deletedIds.length > 0) {
+        deps.realtime.evictSpaceUnauthorized?.(result.spaceId, [], result.deletedPageIds);
+        const scope = await resolveSpaceBroadcastScope(deps.db, auth.workspaceId, result.spaceId);
+        deps.realtime.broadcastWorkspace(
+          auth.workspaceId,
+          {
+            type: 'database:changed',
+            workspaceId: auth.workspaceId,
+            spaceId: result.spaceId,
+            databaseId,
+            action: 'bulk_delete',
+            itemIds: result.deletedIds,
+            actorId: auth.userId,
+            source: 'user',
+            clientId
+          },
+          scope
+        );
+        deps.realtime.broadcastWorkspace(
+          auth.workspaceId,
+          {
+            type: 'tree:changed',
+            workspaceId: auth.workspaceId,
+            spaceId: result.spaceId
+          },
+          scope
+        );
+      }
+
+      return c.json({
+        deletedIds: result.deletedIds,
+        skippedLockedIds: result.skippedLockedIds
+      });
+    }
+  );
 
   // GET /api/v1/databases/:databaseId/items/:itemId (Side-Peek Full Payload)
   router.get('/databases/:databaseId/items/:itemId', requireAuth(deps), async (c) => {
@@ -3345,6 +4210,8 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
           id: databaseItems.id,
           pageId: databaseItems.pageId,
           statusKey: databaseItems.statusKey,
+          priorityKey: databaseItems.priorityKey,
+          assigneeId: databaseItems.assigneeId,
           startDate: databaseItems.startDate,
           dueDate: databaseItems.dueDate,
           rowVersion: databaseItems.rowVersion
@@ -3471,7 +4338,7 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
 
       // Level 10: Lock backing page FOR UPDATE AFTER all Level 9 database_items locks/rebalance complete
       const lockedPageRows = await tx
-        .select({ id: pages.id, isLocked: pages.isLocked })
+        .select({ id: pages.id, title: pages.title, isLocked: pages.isLocked })
         .from(pages)
         .where(and(eq(pages.id, lockedItem.pageId), eq(pages.workspaceId, auth.workspaceId), isNull(pages.deletedAt)))
         .orderBy(asc(pages.id))
@@ -3504,6 +4371,9 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
         isLocked: lockedPage.isLocked
       };
 
+      const beforeCustomValues =
+        body.customValues !== undefined ? ((await loadCustomValuesForItems(tx, [itemId])).get(itemId) ?? {}) : null;
+
       await tx
         .update(databaseItems)
         .set(itemPatch)
@@ -3532,9 +4402,116 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
       }
 
       await applyPreparedCustomValues(tx as unknown as AppDeps['db'], itemId, preparedCustom);
+      const afterCustomValues =
+        body.customValues !== undefined ? ((await loadCustomValuesForItems(tx, [itemId])).get(itemId) ?? {}) : null;
+
+      const fields: string[] = [];
+      const changes: Record<string, { from: unknown; to: unknown }> = {};
+      if (body.title !== undefined && body.title !== lockedPage.title) {
+        fields.push('title');
+        changes.title = { from: lockedPage.title, to: body.title };
+      }
+      if (body.statusKey !== undefined && body.statusKey !== lockedItem.statusKey) {
+        fields.push('statusKey');
+        changes.statusKey = { from: lockedItem.statusKey, to: body.statusKey };
+      }
+      if (body.priorityKey !== undefined && body.priorityKey !== lockedItem.priorityKey) {
+        fields.push('priorityKey');
+        changes.priorityKey = { from: lockedItem.priorityKey, to: body.priorityKey };
+      }
+      if (body.assigneeId !== undefined && body.assigneeId !== lockedItem.assigneeId) {
+        fields.push('assigneeId');
+        changes.assigneeId = { from: lockedItem.assigneeId, to: body.assigneeId };
+      }
+      if (body.startDate !== undefined) {
+        const fromIso = toIsoString(lockedItem.startDate);
+        const toIso = toIsoString(parsedStartDate ?? null);
+        if (fromIso !== toIso) {
+          fields.push('startDate');
+          changes.startDate = { from: fromIso, to: toIso };
+        }
+      }
+      if (body.dueDate !== undefined) {
+        const fromIso = toIsoString(lockedItem.dueDate);
+        const toIso = toIsoString(parsedDueDate ?? null);
+        if (fromIso !== toIso) {
+          fields.push('dueDate');
+          changes.dueDate = { from: fromIso, to: toIso };
+        }
+      }
+      if (body.customValues !== undefined && beforeCustomValues && afterCustomValues) {
+        const customFrom: Record<string, unknown> = {};
+        const customTo: Record<string, unknown> = {};
+        for (const key of Object.keys(body.customValues)) {
+          if (!jsonValuesEqual(beforeCustomValues[key], afterCustomValues[key])) {
+            customFrom[key] = beforeCustomValues[key] ?? null;
+            customTo[key] = afterCustomValues[key] ?? null;
+          }
+        }
+        if (Object.keys(customTo).length > 0) {
+          fields.push('customValues');
+          changes.customValues = { from: customFrom, to: customTo };
+        }
+      }
+
+      const effectiveTitle = body.title ?? lockedPage.title;
+      if (fields.length > 0) {
+        await insertActivityLogs(tx, [
+          {
+            workspaceId: auth.workspaceId,
+            actorUserId: auth.userId,
+            entityType: 'database_item',
+            pageId: current.pageId,
+            databaseId,
+            itemId,
+            action: 'task_updated',
+            summary: `${auth.displayName} đã cập nhật công việc "${truncateText(effectiveTitle, 90)}"`,
+            detailsJson: { fields, changes },
+            createdAt: now
+          }
+        ]);
+      }
+
+      let createdNotifications: Awaited<ReturnType<typeof insertNotifications>> = [];
+      if (
+        body.assigneeId !== undefined &&
+        body.assigneeId !== null &&
+        body.assigneeId !== lockedItem.assigneeId &&
+        body.assigneeId !== auth.userId
+      ) {
+        const assigneeCanAccess = await isUserSpaceAccessible(tx, {
+          workspaceId: auth.workspaceId,
+          spaceId: database.spaceId,
+          userId: body.assigneeId
+        });
+        if (assigneeCanAccess) {
+          createdNotifications = await insertNotifications(tx, [
+            {
+              workspaceId: auth.workspaceId,
+              recipientUserId: body.assigneeId,
+              actorUserId: auth.userId,
+              type: 'task_assigned',
+              title: `${auth.displayName} đã giao công việc "${truncateText(effectiveTitle, 180)}" cho bạn`,
+              body: `Trong ${truncateText(database.name, 80)}`,
+              pageId: current.pageId,
+              databaseId,
+              itemId,
+              dedupeKey: `task_assigned:${itemId}:v${lockedItem.rowVersion + 1}:${body.assigneeId}`,
+              createdAt: now
+            }
+          ]);
+        }
+      }
+
       const summary = await loadFormattedItemSummary(tx, databaseId, itemId);
 
-      return { item: summary!, spaceId: database.spaceId, pageId: current.pageId, updatedPageRowVersion };
+      return {
+        item: summary!,
+        spaceId: database.spaceId,
+        pageId: current.pageId,
+        updatedPageRowVersion,
+        createdNotifications
+      };
     });
 
     const scope = await resolveSpaceBroadcastScope(deps.db, auth.workspaceId, updatedItem.spaceId);
@@ -3566,6 +4543,7 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
         scope
       );
     }
+    broadcastNotifications(deps.realtime, updatedItem.createdNotifications);
 
     return c.json({ item: updatedItem.item });
   });
@@ -3599,7 +4577,7 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
       }
 
       const lockedPageRows = await tx
-        .select({ id: pages.id, isLocked: pages.isLocked })
+        .select({ id: pages.id, title: pages.title, isLocked: pages.isLocked })
         .from(pages)
         .where(and(eq(pages.id, lockedItem.pageId), eq(pages.workspaceId, auth.workspaceId), isNull(pages.deletedAt)))
         .orderBy(asc(pages.id))
@@ -3631,6 +4609,21 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
         .update(pages)
         .set({ deletedAt: now, updatedById: auth.userId, updatedAt: now })
         .where(eq(pages.id, existing.pageId));
+
+      await insertActivityLogs(tx, [
+        {
+          workspaceId: auth.workspaceId,
+          actorUserId: auth.userId,
+          entityType: 'database_item',
+          pageId: existing.pageId,
+          databaseId,
+          itemId,
+          action: 'task_deleted',
+          summary: `${auth.displayName} đã xóa công việc "${truncateText(lockedPage.title, 90)}"`,
+          detailsJson: { title: lockedPage.title },
+          createdAt: now
+        }
+      ]);
 
       return { spaceId: database.spaceId, pageId: existing.pageId };
     });
@@ -3780,7 +4773,7 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
         }
 
         const foundPages = await tx
-          .select({ id: pages.id, isLocked: pages.isLocked })
+          .select({ id: pages.id, title: pages.title, isLocked: pages.isLocked })
           .from(pages)
           .where(and(eq(pages.id, foundItem.pageId), eq(pages.workspaceId, auth.workspaceId), isNull(pages.deletedAt)))
           .orderBy(asc(pages.id))
@@ -4025,6 +5018,25 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
           })
           .where(and(eq(databaseItems.id, itemId), isNull(databaseItems.deletedAt)));
 
+        if (foundItem.statusKey !== body.statusKey) {
+          await insertActivityLogs(tx, [
+            {
+              workspaceId: auth.workspaceId,
+              actorUserId: auth.userId,
+              entityType: 'database_item',
+              pageId: foundItem.pageId,
+              databaseId: current.databaseId,
+              itemId,
+              action: 'task_moved',
+              summary: `${auth.displayName} đã chuyển "${truncateText(foundPage.title, 80)}" sang ${body.statusKey}`,
+              detailsJson: {
+                fields: ['statusKey'],
+                changes: { statusKey: { from: foundItem.statusKey, to: body.statusKey } }
+              }
+            }
+          ]);
+        }
+
         const summary = await loadFormattedItemSummary(tx, current.databaseId, itemId);
         return { retry: false as const, databaseId: current.databaseId, spaceId: database.spaceId, moved: summary! };
         });
@@ -4073,6 +5085,81 @@ export function createDatabasesRouter(deps: AppDeps): Hono<AppEnv> {
     );
 
     return c.json({ item: result.moved });
+  });
+
+  // GET /api/v1/databases/:databaseId/items/:itemId/activity?limit=50&offset=0
+  router.get('/databases/:databaseId/items/:itemId/activity', requireAuth(deps), async (c) => {
+    const auth = getAuth(c);
+    const databaseId = assertUuid(c.req.param('databaseId'), 'databaseId');
+    const itemId = assertUuid(c.req.param('itemId'), 'itemId');
+    const query = parseQueryWithSchema(c, ListActivityQuerySchema);
+
+    await requireAccessibleDatabase(deps.db, auth, databaseId);
+
+    const itemRows = await deps.db
+      .select({ id: databaseItems.id, pageId: databaseItems.pageId })
+      .from(databaseItems)
+      .innerJoin(pages, eq(pages.id, databaseItems.pageId))
+      .where(
+        and(
+          eq(databaseItems.id, itemId),
+          eq(databaseItems.databaseId, databaseId),
+          isNull(databaseItems.deletedAt),
+          isNull(pages.deletedAt)
+        )
+      )
+      .limit(1);
+
+    const item = itemRows[0];
+    if (!item) {
+      throw new AppError({
+        status: 404,
+        title: 'Task Not Found',
+        detail: 'Task item was not found.',
+        errorCode: 'ITEM_NOT_FOUND'
+      });
+    }
+
+    const whereCond = and(
+      eq(activityLogs.workspaceId, auth.workspaceId),
+      or(eq(activityLogs.itemId, itemId), eq(activityLogs.pageId, item.pageId))!
+    )!;
+
+    const [countRows, rows] = await Promise.all([
+      deps.db.select({ total: count() }).from(activityLogs).where(whereCond),
+      deps.db
+        .select({
+          id: activityLogs.id,
+          workspaceId: activityLogs.workspaceId,
+          actorUserId: activityLogs.actorUserId,
+          actorDisplayName: users.displayName,
+          actorEmail: users.email,
+          entityType: activityLogs.entityType,
+          pageId: activityLogs.pageId,
+          databaseId: activityLogs.databaseId,
+          itemId: activityLogs.itemId,
+          action: activityLogs.action,
+          summary: activityLogs.summary,
+          detailsJson: activityLogs.detailsJson,
+          createdAt: activityLogs.createdAt
+        })
+        .from(activityLogs)
+        .leftJoin(users, eq(users.id, activityLogs.actorUserId))
+        .where(whereCond)
+        .orderBy(desc(activityLogs.createdAt), desc(activityLogs.id))
+        .limit(query.limit)
+        .offset(query.offset)
+    ]);
+
+    const total = Number(countRows[0]?.total ?? 0);
+
+    return c.json({
+      activities: rows.map(formatActivityLogDto),
+      total,
+      limit: query.limit,
+      offset: query.offset,
+      hasMore: query.offset + rows.length < total
+    });
   });
 
   return router;

@@ -2,48 +2,73 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
-  ArrowDown,
-  ArrowUp,
-  Calendar,
-  CalendarRange,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Edit3,
-  Filter,
-  Kanban,
   LayoutTemplate,
-  List,
-  Lock,
-  MessageSquare,
+  Link2,
+  Loader2,
   Plus,
-  Search,
   Settings,
   SlidersHorizontal,
-  Table2,
+  Star,
   Trash2,
   X
 } from 'lucide-react';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   compareFractionalKeys,
   extractDateOnlyInput,
-  formatDateOnlyVi,
   generateKeyBetween,
-  isSafeLinkUrl,
-  normalizeDateOnlyToIso,
   type CustomPropertyValue,
   type CustomValuesMap,
+  type DatabaseColumnCalculation,
   type DatabasePropertyType,
+  type DatabaseViewConfig,
   type DatabaseViewFilter,
   type DatabaseViewSort,
-  type DatabaseViewType
+  type DatabaseViewType,
+  type UpdateViewRequest
 } from '@teamdesk/shared';
 import { renderNodeIcon } from '../components/AppShell';
-import { Badge, getInitials } from '../components/Badge';
+import { Badge } from '../components/Badge';
+import { CalendarView } from '../components/CalendarView';
+import { GalleryView } from '../components/GalleryView';
 import { KanbanBoard, type KanbanMovePayload } from '../components/KanbanBoard';
+import {
+  AnchoredPopover,
+  DatePopover,
+  MultiSelectPopover,
+  PersonPopover,
+  SelectOptionPopover
+} from '../components/PropertyPickers';
 import { SidePeekDrawer, extractCustomValuesMap } from '../components/SidePeekDrawer';
 import { TemplateGalleryModal } from '../components/TemplateGalleryModal';
 import { TimelineView } from '../components/TimelineView';
+import { TopBarPortal } from '../components/TopBarContext';
+import { DatabaseListView } from '../components/database/DatabaseListView';
+import { DatabaseTableView } from '../components/database/DatabaseTableView';
+import { DatabaseToolbar } from '../components/database/DatabaseToolbar';
+import { FilterBuilderPopover } from '../components/database/FilterBuilderPopover';
+import { GroupByPopover } from '../components/database/GroupByPopover';
+import { PropertiesVisibilityPopover } from '../components/database/PropertiesVisibilityPopover';
+import { SortBuilderPopover } from '../components/database/SortBuilderPopover';
+import { ViewSettingsPopover } from '../components/database/ViewSettingsPopover';
+import {
+  buildGroupPatchForDrop,
+  buildQuickCreatePayloadForBucket,
+  clampColumnWidth,
+  getToggleableProperties,
+  groupItemsByDescriptor,
+  isViewStateDirty,
+  normalizeCorePropertyKey,
+  resolveActiveGroupBy,
+  resolveVisiblePropertyKeys,
+  sanitizeCompleteFilters,
+  sanitizeSorts,
+  sanitizeViewConfig,
+  serializeVisiblePropertyKeys
+} from '../components/database/viewUtils';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import {
   ApiClientError,
@@ -52,8 +77,11 @@ import {
   type DatabasePayloadDto,
   type DatabasePropertyDto,
   type DatabaseViewDto,
-  type SelectOptionDto
+  type SelectOptionDto,
+  type SpaceDto,
+  type WorkspaceTemplateDto
 } from '../lib/api';
+import { copyTextToClipboard } from '../lib/pageAppearance';
 import { useWorkspaceStore } from '../store/useWorkspaceStore';
 
 const PAGE_SIZE = 50;
@@ -96,10 +124,7 @@ const OPTION_COLOR_CHOICES: Array<{ value: SelectOptionDto['color']; label: stri
   { value: 'rose', label: 'Đỏ hồng' }
 ];
 
-function getDefaultSortDir(sortKey: string): 'asc' | 'desc' {
-  if (sortKey === 'updatedAt' || sortKey === 'priority') return 'desc';
-  return 'asc';
-}
+
 
 function slugifyPropertyKey(name: string): string {
   const ascii = name
@@ -140,129 +165,7 @@ function parseOptionsInput(raw: string): SelectOptionDto[] {
     }));
 }
 
-function TableCustomInputCell({
-  item,
-  prop,
-  initialStr,
-  rowDisabled,
-  onCommit,
-  onValidationError
-}: {
-  item: DatabaseItemSummaryDto;
-  prop: DatabasePropertyDto;
-  initialStr: string;
-  rowDisabled: boolean;
-  onCommit: (nextVal: CustomPropertyValue) => Promise<unknown> | void;
-  onValidationError: (msg: string) => void;
-}) {
-  const [draft, setDraft] = useState(initialStr);
-  const [isFocused, setIsFocused] = useState(false);
-  const isFocusedRef = useRef(false);
-  const isDirtyRef = useRef(false);
-  const latestInitialRef = useRef(initialStr);
-  latestInitialRef.current = initialStr;
-  const lastSyncedInitialRef = useRef(initialStr);
-  const pendingCommitStrRef = useRef<string | null>(null);
-  const mountedRef = useRef(true);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (initialStr !== lastSyncedInitialRef.current) {
-      lastSyncedInitialRef.current = initialStr;
-      pendingCommitStrRef.current = null;
-    }
-    if (!isFocused && !isDirtyRef.current && pendingCommitStrRef.current === null) {
-      setDraft(initialStr);
-    }
-  }, [initialStr, isFocused]);
-
-  return (
-    <input
-      type={prop.type === 'number' ? 'number' : prop.type === 'url' ? 'url' : 'text'}
-      aria-label={`${prop.name} cho ${item.title}`}
-      disabled={rowDisabled}
-      value={draft}
-      onFocus={() => {
-        isFocusedRef.current = true;
-        setIsFocused(true);
-      }}
-      onChange={(e) => {
-        isDirtyRef.current = true;
-        pendingCommitStrRef.current = null;
-        setDraft(e.target.value);
-      }}
-      onBlur={() => {
-        isFocusedRef.current = false;
-        setIsFocused(false);
-        const raw = draft.trim();
-        const isEquivalentNumeric =
-          prop.type === 'number' &&
-          raw !== '' &&
-          initialStr !== '' &&
-          Number.isFinite(Number(raw)) &&
-          Number.isFinite(Number(initialStr)) &&
-          Number(raw) === Number(initialStr);
-        if (raw === initialStr || isEquivalentNumeric) {
-          isDirtyRef.current = false;
-          pendingCommitStrRef.current = null;
-          setDraft(initialStr);
-          return;
-        }
-        let nextVal: CustomPropertyValue;
-        if (prop.type === 'number') {
-          if (!raw) {
-            nextVal = null;
-          } else {
-            const num = Number(raw);
-            if (!Number.isFinite(num)) {
-              onValidationError(`Giá trị "${prop.name}" phải là số hợp lệ.`);
-              return;
-            }
-            nextVal = num;
-          }
-        } else {
-          nextVal = raw || null;
-        }
-        const canonicalStr =
-          nextVal === null ? '' : typeof nextVal === 'number' ? String(nextVal) : raw;
-        isDirtyRef.current = false;
-        pendingCommitStrRef.current = raw;
-        setDraft(raw);
-        Promise.resolve(onCommit(nextVal)).then(
-          () => {
-            if (
-              pendingCommitStrRef.current === raw &&
-              latestInitialRef.current === canonicalStr
-            ) {
-              pendingCommitStrRef.current = null;
-              if (mountedRef.current && !isFocusedRef.current && !isDirtyRef.current) {
-                setDraft(latestInitialRef.current);
-              }
-            }
-          },
-          () => {
-            pendingCommitStrRef.current = null;
-            if (mountedRef.current && !isFocusedRef.current && !isDirtyRef.current) {
-              setDraft(latestInitialRef.current);
-            }
-          }
-        );
-      }}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter') {
-          (e.target as HTMLInputElement).blur();
-        }
-      }}
-      className="w-28 rounded border border-line bg-bg px-2 py-1 text-xs text-ink disabled:opacity-50"
-    />
-  );
-}
 
 export function DatabasePage() {
   const { databaseId } = useParams();
@@ -275,37 +178,55 @@ export function DatabasePage() {
   const setActiveSpaceId = useWorkspaceStore((s) => s.setActiveSpaceId);
   const canWrite = session?.role === 'admin' || session?.role === 'member';
 
+  // M3b full local view state (hydrated from selected view, compared for Unsaved-View Banner)
   const [activeView, setActiveView] = useState<DatabaseViewType>('board');
+  const [localGroupByPropertyId, setLocalGroupByPropertyId] = useState<string | null>(null);
+  const [localFilters, setLocalFilters] = useState<DatabaseViewFilter[]>([]);
+  const [localSorts, setLocalSorts] = useState<DatabaseViewSort[]>([]);
+  const [localVisiblePropertyKeys, setLocalVisiblePropertyKeys] = useState<string[]>([]);
+  const [localConfigJson, setLocalConfigJson] = useState<DatabaseViewConfig>({});
+
   const [searchText, setSearchText] = useState('');
   const [debouncedSearchText, setDebouncedSearchText] = useState('');
-  const [statusFilter, setStatusFilter] = useState('');
-  const [priorityFilter, setPriorityFilter] = useState('');
-  const [assigneeFilter, setAssigneeFilter] = useState('');
-  const [sortBy, setSortBy] = useState('position');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [offset, setOffset] = useState(0);
   const [currentCursor, setCurrentCursor] = useState<string | undefined>(undefined);
   const [cursorStack, setCursorStack] = useState<string[]>([]);
 
+  // M3b toolbar popover state
+  const [toolbarPopover, setToolbarPopover] = useState<{
+    kind: 'view-settings' | 'filter' | 'sort' | 'properties' | 'group';
+    anchorEl: HTMLElement;
+  } | null>(null);
+
+  // M3b F29 Bulk selection & delete confirmation state
+  const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(() => new Set());
+  const [confirmBulkDeleteIds, setConfirmBulkDeleteIds] = useState<string[] | null>(null);
+
   const [boardError, setBoardError] = useState<string | null>(null);
   const [pendingItemIds, setPendingItemIds] = useState<Set<string>>(() => new Set());
+  const pendingItemIdsRef = useRef<Set<string>>(new Set());
   const [editingTitleItemId, setEditingTitleItemId] = useState<string | null>(null);
   const [editingTitleDraft, setEditingTitleDraft] = useState('');
   const [showTemplateGallery, setShowTemplateGallery] = useState(false);
 
-  // Create Task modal state
-  const [showCreateModal, setShowCreateModal] = useState(false);
-  const [createModalError, setCreateModalError] = useState<string | null>(null);
-  const [newTaskTitle, setNewTaskTitle] = useState('');
-  const [newTaskStatus, setNewTaskStatus] = useState('todo');
-  const [newTaskPriority, setNewTaskPriority] = useState('medium');
-  const [newTaskAssignee, setNewTaskAssignee] = useState('');
-  const [newTaskStartDate, setNewTaskStartDate] = useState('');
-  const [newTaskDueDate, setNewTaskDueDate] = useState('');
-  const [newTaskMarkdown, setNewTaskMarkdown] = useState('');
+  // F12 Split "Tạo mới ▾" menu state
+  const [createMenuAnchor, setCreateMenuAnchor] = useState<HTMLElement | null>(null);
+  const createMenuOpen = Boolean(createMenuAnchor);
+
+  // F10 Flat Table View popover & inline bottom creation row state
+  const [activeTableCell, setActiveTableCell] = useState<{
+    itemId: string;
+    colKey: string;
+    anchorEl: HTMLElement;
+  } | null>(null);
+  const [tableAddingRow, setTableAddingRow] = useState(false);
+  const [tableNewTitle, setTableNewTitle] = useState('');
+  const tableCreateGuardRef = useRef(false);
 
   // Create View modal state & delete confirmation
   const [showCreateViewModal, setShowCreateViewModal] = useState(false);
+  const showCreateViewModalRef = useRef(false);
+  showCreateViewModalRef.current = showCreateViewModal;
   const [viewModalError, setViewModalError] = useState<string | null>(null);
   const [newViewName, setNewViewName] = useState('');
   const [newViewType, setNewViewType] = useState<DatabaseViewType>('table');
@@ -313,6 +234,12 @@ export function DatabasePage() {
 
   // Properties CRUD modal state & options editor
   const [showPropsModal, setShowPropsModal] = useState(false);
+  const showPropsModalRef = useRef(false);
+  showPropsModalRef.current = showPropsModal;
+  const localFiltersRef = useRef(localFilters);
+  localFiltersRef.current = localFilters;
+  const localSortsRef = useRef(localSorts);
+  localSortsRef.current = localSorts;
   const [propsModalError, setPropsModalError] = useState<string | null>(null);
   const [newPropName, setNewPropName] = useState('');
   const [newPropKey, setNewPropKey] = useState('');
@@ -333,19 +260,13 @@ export function DatabasePage() {
   const [dbDescDraft, setDbDescDraft] = useState('');
   const [confirmDeleteDb, setConfirmDeleteDb] = useState(false);
 
-  const createModalRef = useRef<HTMLFormElement | null>(null);
   const createViewModalRef = useRef<HTMLFormElement | null>(null);
   const propsModalRef = useRef<HTMLDivElement | null>(null);
+  const newPropNameInputRef = useRef<HTMLInputElement | null>(null);
   const settingsModalRef = useRef<HTMLFormElement | null>(null);
   const confirmDeleteViewRef = useRef<HTMLDivElement | null>(null);
   const confirmDeletePropRef = useRef<HTMLDivElement | null>(null);
-
-  useFocusTrap(createModalRef, {
-    isOpen: showCreateModal,
-    onEscape: () => setShowCreateModal(false),
-    ignoreEscapeWhen: () => useWorkspaceStore.getState().commandPaletteOpen,
-    captureEscape: true
-  });
+  const confirmBulkDeleteRef = useRef<HTMLDivElement | null>(null);
 
   useFocusTrap(createViewModalRef, {
     isOpen: showCreateViewModal,
@@ -389,6 +310,13 @@ export function DatabasePage() {
     captureEscape: true
   });
 
+  useFocusTrap(confirmBulkDeleteRef, {
+    isOpen: Boolean(confirmBulkDeleteIds),
+    onEscape: () => setConfirmBulkDeleteIds(null),
+    ignoreEscapeWhen: () => useWorkspaceStore.getState().commandPaletteOpen,
+    captureEscape: true
+  });
+
   useEffect(() => {
     if (searchText === debouncedSearchText) return;
     const timer = window.setTimeout(() => {
@@ -417,47 +345,75 @@ export function DatabasePage() {
   const applyViewState = useCallback(
     (view: DatabaseViewDto) => {
       setActiveView(view.type);
+      setLocalGroupByPropertyId(view.groupByPropertyId ?? null);
+      setLocalFilters(
+        Array.isArray(view.filtersJson)
+          ? view.filtersJson.map((f) => ({
+              ...f,
+              propertyKey: normalizeCorePropertyKey(f.propertyKey)
+            }))
+          : []
+      );
+      setLocalSorts(
+        Array.isArray(view.sortsJson)
+          ? view.sortsJson.map((s) => ({
+              ...s,
+              propertyKey: normalizeCorePropertyKey(s.propertyKey)
+            }))
+          : []
+      );
+      setLocalVisiblePropertyKeys(
+        Array.isArray(view.visiblePropertyKeys) ? [...view.visiblePropertyKeys] : []
+      );
+      setLocalConfigJson(view.configJson ? { ...view.configJson } : {});
       setSearchText('');
       setDebouncedSearchText('');
-      const filters = view.filtersJson ?? [];
-      const stFilter = filters.find((f) => f.propertyKey === 'status')?.value;
-      const prFilter = filters.find((f) => f.propertyKey === 'priority')?.value;
-      const asFilter = filters.find((f) => f.propertyKey === 'assignee')?.value;
-      setStatusFilter(typeof stFilter === 'string' ? stFilter : '');
-      setPriorityFilter(typeof prFilter === 'string' ? prFilter : '');
-      setAssigneeFilter(typeof asFilter === 'string' ? asFilter : '');
-      const firstSort = view.sortsJson?.[0];
-      const allowedSortKeys = new Set(['position', 'title', 'startDate', 'dueDate', 'updatedAt', 'priority']);
-      const rawSortKey = firstSort?.propertyKey === 'start_date'
-        ? 'startDate'
-        : firstSort?.propertyKey === 'due_date'
-          ? 'dueDate'
-          : firstSort?.propertyKey;
-      const nextSortBy = rawSortKey && allowedSortKeys.has(rawSortKey) ? rawSortKey : 'position';
-      setSortBy(nextSortBy);
-      setSortDir(firstSort?.direction ?? getDefaultSortDir(nextSortBy));
+      setToolbarPopover(null);
+      setSelectedRowIds(new Set());
       resetPagination();
     },
     [resetPagination]
   );
 
+  // Cached schema snapshot used to sanitize draft filters/sorts before issuing GET /databases/:id
+  const [knownProperties, setKnownProperties] = useState<DatabasePropertyDto[]>([]);
+  const knownStatusOptions = useMemo(() => {
+    const prop = knownProperties.find((p) => p.key === 'status');
+    return prop?.configJson.options?.length ? prop.configJson.options : FALLBACK_STATUSES;
+  }, [knownProperties]);
+  const knownPriorityOptions = useMemo(() => {
+    const prop = knownProperties.find((p) => p.key === 'priority');
+    return prop?.configJson.options?.length ? prop.configJson.options : FALLBACK_PRIORITIES;
+  }, [knownProperties]);
+
+  const activeCompleteFilters = useMemo(
+    () =>
+      sanitizeCompleteFilters(
+        localFilters,
+        knownProperties,
+        knownStatusOptions,
+        knownPriorityOptions
+      ),
+    [localFilters, knownProperties, knownStatusOptions, knownPriorityOptions]
+  );
+
+  const activeSorts = useMemo(
+    () => sanitizeSorts(localSorts, knownProperties, knownStatusOptions, knownPriorityOptions),
+    [localSorts, knownProperties, knownStatusOptions, knownPriorityOptions]
+  );
+
   const queryString = useMemo(() => {
     const p = new URLSearchParams();
-    if (statusFilter) p.set('status', statusFilter);
-    if (priorityFilter) p.set('priority', priorityFilter);
-    if (assigneeFilter) p.set('assigneeId', assigneeFilter);
+    if (activeCompleteFilters.length > 0) p.set('filters', JSON.stringify(activeCompleteFilters));
+    if (activeSorts.length > 0) p.set('sorts', JSON.stringify(activeSorts));
     if (debouncedSearchText.trim()) p.set('q', debouncedSearchText.trim());
-    if (sortBy !== 'position') {
-      p.set('sortBy', sortBy);
-      p.set('sortDir', sortDir);
-    }
     if (offset > 0 || currentCursor) {
       p.set('limit', String(PAGE_SIZE));
       if (currentCursor) p.set('cursor', currentCursor);
       else p.set('offset', String(offset));
     }
     return p.toString();
-  }, [statusFilter, priorityFilter, assigneeFilter, debouncedSearchText, sortBy, sortDir, offset, currentCursor]);
+  }, [activeCompleteFilters, activeSorts, debouncedSearchText, offset, currentCursor]);
 
   const activeQueryKey = useMemo(
     () => ['database', databaseId, queryString] as const,
@@ -469,18 +425,21 @@ export function DatabasePage() {
     placeholderData: keepPreviousData,
     queryFn: () =>
       api.getDatabase(databaseId!, {
-        status: statusFilter || undefined,
-        priority: priorityFilter || undefined,
-        assigneeId: assigneeFilter || undefined,
+        filters: activeCompleteFilters.length > 0 ? activeCompleteFilters : undefined,
+        sorts: activeSorts.length > 0 ? activeSorts : undefined,
         q: debouncedSearchText.trim() || undefined,
-        sortBy: sortBy !== 'position' ? sortBy : undefined,
-        sortDir: sortBy !== 'position' ? sortDir : undefined,
         limit: offset > 0 || currentCursor ? PAGE_SIZE : undefined,
         offset: offset > 0 && !currentCursor ? offset : undefined,
         cursor: currentCursor
       }),
     enabled: Boolean(databaseId)
   });
+
+  useEffect(() => {
+    if (dbQuery.data?.properties) {
+      setKnownProperties(dbQuery.data.properties);
+    }
+  }, [dbQuery.data?.properties]);
 
   // Sync sidebar active space when opening a database directly or across spaces
   useEffect(() => {
@@ -489,6 +448,72 @@ export function DatabasePage() {
       setActiveSpaceId(dbSpaceId);
     }
   }, [dbQuery.data?.database.spaceId, activeSpaceId, setActiveSpaceId]);
+
+  const workspaceId = session?.workspace.id ?? null;
+  const userId = session?.user.id ?? null;
+
+  // Passively subscribe to AppShell's cached ['spaces'] query (zero extra requests in standalone renders)
+  const cachedSpacesQuery = useQuery<{ items: SpaceDto[] }>({
+    queryKey: ['spaces'],
+    queryFn: () => api.listSpaces(),
+    enabled: false
+  });
+
+  useEffect(() => {
+    const loadedDb = dbQuery.data?.database;
+    if (!workspaceId || !userId || !loadedDb) return;
+    useWorkspaceStore.getState().recordRecent(
+      workspaceId,
+      {
+        targetType: 'database',
+        targetId: loadedDb.id,
+        spaceId: loadedDb.spaceId,
+        title: loadedDb.name,
+        icon: loadedDb.icon
+      },
+      userId
+    );
+  }, [
+    workspaceId,
+    userId,
+    dbQuery.data?.database.id,
+    dbQuery.data?.database.name,
+    dbQuery.data?.database.icon,
+    dbQuery.data?.database.spaceId
+  ]);
+
+  const favoritesQuery = useQuery({
+    queryKey: ['favorites', workspaceId],
+    queryFn: () => api.listFavorites(),
+    enabled: Boolean(session)
+  });
+  const favoritesList = Array.isArray(favoritesQuery.data?.favorites)
+    ? favoritesQuery.data.favorites
+    : [];
+  const isFavorited = Boolean(
+    databaseId &&
+      favoritesList.some((fav) => fav.targetType === 'database' && fav.targetId === databaseId)
+  );
+
+  const toggleFavoriteMutation = useMutation({
+    mutationFn: async (currentlyFavorited: boolean) => {
+      if (!databaseId) return;
+      if (currentlyFavorited) {
+        await api.removeFavorite('database', databaseId);
+      } else {
+        await api.addFavorite({ targetType: 'database', targetId: databaseId });
+      }
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['favorites'] });
+    },
+    onError: (err) => {
+      useWorkspaceStore.getState().pushToast({
+        message: err instanceof ApiClientError ? err.message : 'Không thể cập nhật mục yêu thích.',
+        variant: 'error'
+      });
+    }
+  });
 
   const membersQuery = useQuery({
     queryKey: ['members'],
@@ -533,13 +558,19 @@ export function DatabasePage() {
     }
   }, [databaseId, viewIdParam, selectedViewObj, pendingView, views, applyViewState]);
 
-  // Reset pagination and pending view when database changes
+  // Reset pagination, selection, and pending view when database changes
   useEffect(() => {
     setPendingView((prev) => (prev && prev.dbId !== databaseId ? null : prev));
+    setSelectedRowIds(new Set());
+    setConfirmBulkDeleteIds(null);
+    setToolbarPopover(null);
+    setKnownProperties([]);
     resetPagination();
   }, [databaseId, resetPagination]);
 
   const properties = dbQuery.data?.properties ?? [];
+  const propertiesRef = useRef(properties);
+  propertiesRef.current = properties;
   const customProps = useMemo(() => properties.filter((p) => !p.isSystem), [properties]);
 
   const statusOptions = useMemo(() => {
@@ -552,8 +583,32 @@ export function DatabasePage() {
     return prop?.configJson.options?.length ? prop.configJson.options : FALLBACK_PRIORITIES;
   }, [properties]);
 
-  const statusMap = useMemo(() => new Map(statusOptions.map((o) => [o.key, o])), [statusOptions]);
-  const priorityMap = useMemo(() => new Map(priorityOptions.map((o) => [o.key, o])), [priorityOptions]);
+  const defaultStatusFromFilter = useMemo(() => {
+    const f = activeCompleteFilters.find(
+      (r) => r.propertyKey === 'status' && r.operator === 'eq' && typeof r.value === 'string'
+    );
+    return typeof f?.value === 'string' ? f.value : '';
+  }, [activeCompleteFilters]);
+
+  const defaultPriorityFromFilter = useMemo(() => {
+    const f = activeCompleteFilters.find(
+      (r) => r.propertyKey === 'priority' && r.operator === 'eq' && typeof r.value === 'string'
+    );
+    return typeof f?.value === 'string' ? f.value : '';
+  }, [activeCompleteFilters]);
+
+  const defaultAssigneeFromFilter = useMemo(() => {
+    const f = activeCompleteFilters.find(
+      (r) => r.propertyKey === 'assignee' && r.operator === 'eq' && typeof r.value === 'string'
+    );
+    return typeof f?.value === 'string' ? f.value : '';
+  }, [activeCompleteFilters]);
+
+  const taskTemplatesQuery = useQuery({
+    queryKey: ['templates', 'task'],
+    queryFn: () => api.listTemplates('task'),
+    enabled: canWrite && createMenuOpen
+  });
 
   const createItemMutation = useMutation({
     mutationFn: (payload: {
@@ -564,6 +619,7 @@ export function DatabasePage() {
       startDate?: string | null;
       dueDate?: string | null;
       markdown?: string;
+      customValues?: CustomValuesMap;
     }) =>
       api.createDatabaseItem(databaseId!, {
         ...payload,
@@ -571,14 +627,83 @@ export function DatabasePage() {
       }),
     onSuccess: () => {
       setBoardError(null);
-      setCreateModalError(null);
       void queryClient.invalidateQueries({ queryKey: ['database', databaseId] });
       void queryClient.invalidateQueries({ queryKey: ['search'] });
     },
     onError: (err) => {
       const msg = err instanceof ApiClientError ? err.message : 'Tạo task thất bại.';
       setBoardError(msg);
-      setCreateModalError(msg);
+    }
+  });
+
+  const applyTaskTemplateMutation = useMutation({
+    mutationFn: (tpl: WorkspaceTemplateDto) =>
+      api.applyTemplate(tpl.id, {
+        databaseId: databaseId!,
+        spaceId: dbQuery.data?.database.spaceId,
+        ...(defaultStatusFromFilter ? { statusKey: defaultStatusFromFilter } : {}),
+        ...(defaultPriorityFromFilter ? { priorityKey: defaultPriorityFromFilter } : {})
+      }),
+    onSuccess: (res) => {
+      setCreateMenuAnchor(null);
+      setBoardError(null);
+      void queryClient.invalidateQueries({ queryKey: ['database', databaseId] });
+      void queryClient.invalidateQueries({ queryKey: ['space-tree'] });
+      void queryClient.invalidateQueries({ queryKey: ['search'] });
+      if (res.kind === 'task') {
+        openSidePeek(res.item.id);
+      }
+    },
+    onError: (err) => {
+      const msg = err instanceof ApiClientError ? err.message : 'Không thể áp dụng mẫu công việc.';
+      setBoardError(msg);
+      useWorkspaceStore.getState().pushToast({ message: msg, variant: 'error' });
+    }
+  });
+
+  const deleteItemMutation = useMutation({
+    mutationFn: (item: DatabaseItemSummaryDto) => api.deleteDatabaseItem(databaseId!, item.id),
+    onSuccess: (_res, item) => {
+      setBoardError(null);
+      if (selectedItemId === item.id) {
+        closeSidePeek();
+      }
+      const currentSession = useWorkspaceStore.getState().session;
+      const wsId = currentSession?.workspace.id;
+      const uid = currentSession?.user.id;
+      if (wsId && uid) {
+        useWorkspaceStore.getState().removeRecent(wsId, 'page', item.pageId, uid);
+      }
+      queryClient.removeQueries({ queryKey: ['database-item', databaseId, item.id] });
+      void queryClient.invalidateQueries({ queryKey: ['database', databaseId] });
+      void queryClient.invalidateQueries({ queryKey: ['space-tree'] });
+      void queryClient.invalidateQueries({ queryKey: ['trash'] });
+      void queryClient.invalidateQueries({ queryKey: ['search'] });
+      void queryClient.invalidateQueries({ queryKey: ['favorites'] });
+      useWorkspaceStore.getState().pushToast({
+        message: `Đã chuyển "${item.title}" vào thùng rác`,
+        variant: 'info',
+        action: {
+          label: 'Hoàn tác',
+          onClick: async () => {
+            await api.restorePage(item.pageId);
+            void queryClient.invalidateQueries({ queryKey: ['database', databaseId] });
+            void queryClient.invalidateQueries({ queryKey: ['space-tree'] });
+            void queryClient.invalidateQueries({ queryKey: ['trash'] });
+            void queryClient.invalidateQueries({ queryKey: ['search'] });
+            void queryClient.invalidateQueries({ queryKey: ['favorites'] });
+            useWorkspaceStore.getState().pushToast({
+              message: `Đã khôi phục "${item.title}"`,
+              variant: 'success'
+            });
+          }
+        }
+      });
+    },
+    onError: (err) => {
+      const msg = err instanceof ApiClientError ? err.message : 'Xóa task thất bại.';
+      setBoardError(msg);
+      useWorkspaceStore.getState().pushToast({ message: msg, variant: 'error' });
     }
   });
 
@@ -619,7 +744,7 @@ export function DatabasePage() {
             ? { ...it, statusKey: payload.statusKey, ...(nextPos ? { position: nextPos } : {}) }
             : it
         );
-        if (sortBy === 'position') {
+        if (activeSorts.length === 0) {
           updatedItems.sort((a, b) => compareFractionalKeys(a.position, b.position));
         }
         queryClient.setQueryData<DatabasePayloadDto>(activeQueryKey, {
@@ -656,6 +781,7 @@ export function DatabasePage() {
       return api.updateDatabaseItem(databaseId!, itemId, body);
     },
     onMutate: (vars) => {
+      pendingItemIdsRef.current.add(vars.itemId);
       setBoardError(null);
       setPendingItemIds((prev) => {
         const next = new Set(prev);
@@ -681,6 +807,7 @@ export function DatabasePage() {
       setBoardError(err instanceof ApiClientError ? err.message : 'Cập nhật task thất bại.');
     },
     onSettled: (_data, _err, vars) => {
+      pendingItemIdsRef.current.delete(vars.itemId);
       setPendingItemIds((prev) => {
         const next = new Set(prev);
         next.delete(vars.itemId);
@@ -689,14 +816,106 @@ export function DatabasePage() {
     }
   });
 
+  const bulkUpdateMutation = useMutation({
+    mutationFn: (body: {
+      itemIds: string[];
+      statusKey?: string;
+      priorityKey?: string;
+      assigneeId?: string | null;
+    }) => api.bulkUpdateDatabaseItems(databaseId!, body),
+    onSuccess: (res) => {
+      setBoardError(null);
+      setSelectedRowIds(new Set());
+      void queryClient.invalidateQueries({ queryKey: ['database', databaseId] });
+      void queryClient.invalidateQueries({ queryKey: ['database-item', databaseId] });
+      const updated = res.updatedIds.length;
+      const skipped = res.skippedLockedIds.length;
+      if (skipped > 0 && updated > 0) {
+        useWorkspaceStore.getState().pushToast({
+          message: `Đã cập nhật ${updated} mục (bỏ qua ${skipped} mục đang bị khóa).`,
+          variant: 'info'
+        });
+      } else if (skipped > 0 && updated === 0) {
+        useWorkspaceStore.getState().pushToast({
+          message: `Không thể cập nhật: ${skipped} mục đã chọn đang bị khóa.`,
+          variant: 'info'
+        });
+      } else {
+        useWorkspaceStore.getState().pushToast({
+          message: `Đã cập nhật ${updated} mục.`,
+          variant: 'success'
+        });
+      }
+    },
+    onError: (err) => {
+      const msg = err instanceof ApiClientError ? err.message : 'Cập nhật hàng loạt thất bại.';
+      setBoardError(msg);
+      useWorkspaceStore.getState().pushToast({ message: msg, variant: 'error' });
+    }
+  });
+
+  const bulkDeleteMutation = useMutation({
+    mutationFn: (itemIds: string[]) => api.bulkDeleteDatabaseItems(databaseId!, { itemIds }),
+    onSuccess: (res) => {
+      setBoardError(null);
+      setConfirmBulkDeleteIds(null);
+      setSelectedRowIds(new Set());
+      if (selectedItemId && res.deletedIds.includes(selectedItemId)) {
+        closeSidePeek();
+      }
+      void queryClient.invalidateQueries({ queryKey: ['database', databaseId] });
+      void queryClient.invalidateQueries({ queryKey: ['database-item', databaseId] });
+      void queryClient.invalidateQueries({ queryKey: ['space-tree'] });
+      void queryClient.invalidateQueries({ queryKey: ['trash'] });
+      void queryClient.invalidateQueries({ queryKey: ['search'] });
+      void queryClient.invalidateQueries({ queryKey: ['favorites'] });
+      const deleted = res.deletedIds.length;
+      const skipped = res.skippedLockedIds.length;
+      if (skipped > 0 && deleted > 0) {
+        useWorkspaceStore.getState().pushToast({
+          message: `Đã chuyển ${deleted} mục vào thùng rác (bỏ qua ${skipped} mục đang bị khóa).`,
+          variant: 'info'
+        });
+      } else if (skipped > 0 && deleted === 0) {
+        useWorkspaceStore.getState().pushToast({
+          message: `Không thể xóa: ${skipped} mục đã chọn đang bị khóa.`,
+          variant: 'info'
+        });
+      } else {
+        useWorkspaceStore.getState().pushToast({
+          message: `Đã chuyển ${deleted} mục vào thùng rác.`,
+          variant: 'success'
+        });
+      }
+    },
+    onError: (err) => {
+      setConfirmBulkDeleteIds(null);
+      const msg = err instanceof ApiClientError ? err.message : 'Xóa hàng loạt thất bại.';
+      setBoardError(msg);
+      useWorkspaceStore.getState().pushToast({ message: msg, variant: 'error' });
+    }
+  });
+
   const createViewMutation = useMutation({
-    mutationFn: (payload: { name: string; type: DatabaseViewType }) =>
+    mutationFn: (payload: {
+      name: string;
+      type: DatabaseViewType;
+      groupByPropertyId?: string | null;
+      filtersJson?: DatabaseViewFilter[];
+      sortsJson?: DatabaseViewSort[];
+      visiblePropertyKeys?: string[];
+      configJson?: DatabaseViewConfig;
+    }) =>
       api.createView(databaseId!, {
         name: payload.name,
         type: payload.type,
-        filtersJson: [],
-        sortsJson: [],
-        visiblePropertyKeys: ['status', 'priority', 'assignee', 'due_date']
+        ...(payload.groupByPropertyId !== undefined
+          ? { groupByPropertyId: payload.groupByPropertyId }
+          : {}),
+        filtersJson: payload.filtersJson ?? [],
+        sortsJson: payload.sortsJson ?? [],
+        visiblePropertyKeys: payload.visiblePropertyKeys ?? ['status', 'priority', 'assignee', 'due_date'],
+        ...(payload.configJson !== undefined ? { configJson: payload.configJson } : {})
       }),
     onSuccess: (res) => {
       setViewModalError(null);
@@ -720,30 +939,45 @@ export function DatabasePage() {
       void queryClient.invalidateQueries({ queryKey: ['database', databaseId] });
     },
     onError: (err) => {
-      setViewModalError(err instanceof ApiClientError ? err.message : 'Tạo chế độ xem thất bại.');
+      const msg = err instanceof ApiClientError ? err.message : 'Tạo chế độ xem thất bại.';
+      setViewModalError(msg);
+      if (!showCreateViewModalRef.current) {
+        setBoardError(msg);
+        useWorkspaceStore.getState().pushToast({ message: msg, variant: 'error' });
+      }
     }
   });
 
   const updateViewMutation = useMutation({
-    mutationFn: (view: DatabaseViewDto) => {
-      const filtersJson: DatabaseViewFilter[] = [];
-      if (statusFilter) filtersJson.push({ propertyKey: 'status', operator: 'eq', value: statusFilter });
-      if (priorityFilter) filtersJson.push({ propertyKey: 'priority', operator: 'eq', value: priorityFilter });
-      if (assigneeFilter) filtersJson.push({ propertyKey: 'assignee', operator: 'eq', value: assigneeFilter });
-      const sortsJson: DatabaseViewSort[] =
-        sortBy !== 'position' ? [{ propertyKey: sortBy, direction: sortDir }] : [];
-      return api.updateView(databaseId!, view.id, {
-        type: activeView,
-        filtersJson,
-        sortsJson
-      });
-    },
-    onSuccess: () => {
+    mutationFn: ({
+      viewId,
+      body
+    }: {
+      viewId: string;
+      body: UpdateViewRequest;
+      toastMessage?: string;
+    }) => api.updateView(databaseId!, viewId, body),
+    onSuccess: (res, vars) => {
       setBoardError(null);
+      queryClient.setQueriesData<DatabasePayloadDto>(
+        { queryKey: ['database', databaseId] },
+        (old) =>
+          old
+            ? { ...old, views: old.views.map((v) => (v.id === res.view.id ? res.view : v)) }
+            : old
+      );
+      if (vars.toastMessage) {
+        useWorkspaceStore.getState().pushToast({
+          message: vars.toastMessage,
+          variant: 'success'
+        });
+      }
       void queryClient.invalidateQueries({ queryKey: ['database', databaseId] });
     },
     onError: (err) => {
-      setBoardError(err instanceof ApiClientError ? err.message : 'Lưu chế độ xem thất bại.');
+      const msg = err instanceof ApiClientError ? err.message : 'Lưu chế độ xem thất bại.';
+      setBoardError(msg);
+      useWorkspaceStore.getState().pushToast({ message: msg, variant: 'error' });
     }
   });
 
@@ -819,11 +1053,21 @@ export function DatabasePage() {
         configJson: options && options.length > 0 ? { options } : {}
       });
     },
-    onSuccess: () => {
+    onSuccess: (res) => {
       setPropsModalError(null);
       setNewPropName('');
       setNewPropKey('');
       setNewPropOptionsText('');
+      // Immediately surface newly created custom column in active view if visiblePropertyKeys is non-empty
+      if (res?.property?.key) {
+        const newKey = res.property.key;
+        setLocalVisiblePropertyKeys((prev) => {
+          if (prev.length === 0) return prev;
+          const withoutTitle = prev.filter((k) => k !== 'title');
+          if (withoutTitle.includes(newKey)) return prev;
+          return [...withoutTitle, newKey];
+        });
+      }
       void queryClient.invalidateQueries({ queryKey: ['database', databaseId] });
     },
     onError: (err) => {
@@ -847,19 +1091,24 @@ export function DatabasePage() {
       }),
     onSuccess: (_res, vars) => {
       setPropsModalError(null);
+      setBoardError(null);
       if (vars.configJson && editingOptionsPropId === vars.propertyId) {
         setEditingOptionsPropId(null);
       }
       void queryClient.invalidateQueries({ queryKey: ['database', databaseId] });
     },
     onError: (err) => {
-      if (err instanceof ApiClientError && err.errorCode === 'OPTION_IN_USE') {
-        setPropsModalError(
-          'Không thể xóa tùy chọn đang được sử dụng bởi một hoặc nhiều công việc. Hãy chuyển các công việc đó sang giá trị khác trước khi xóa.'
-        );
-        return;
+      const msg =
+        err instanceof ApiClientError && err.errorCode === 'OPTION_IN_USE'
+          ? 'Không thể xóa tùy chọn đang được sử dụng bởi một hoặc nhiều công việc. Hãy chuyển các công việc đó sang giá trị khác trước khi xóa.'
+          : err instanceof ApiClientError
+            ? err.message
+            : 'Cập nhật thuộc tính thất bại.';
+      setPropsModalError(msg);
+      if (!showPropsModalRef.current) {
+        setBoardError(msg);
+        useWorkspaceStore.getState().pushToast({ message: msg, variant: 'error' });
       }
-      setPropsModalError(err instanceof ApiClientError ? err.message : 'Cập nhật thuộc tính thất bại.');
     }
   });
 
@@ -867,15 +1116,51 @@ export function DatabasePage() {
     mutationFn: (propertyId: string) => api.deleteProperty(databaseId!, propertyId),
     onSuccess: (_res, deletedPropId) => {
       setPropsModalError(null);
+      setBoardError(null);
       setConfirmDeleteProp(null);
       if (editingOptionsPropId === deletedPropId) {
         setEditingOptionsPropId(null);
+      }
+      const deletedProp = propertiesRef.current.find((p) => p.id === deletedPropId);
+      if (deletedProp) {
+        const delKey = deletedProp.key;
+        const hadFilter = localFiltersRef.current.some(
+          (f) => normalizeCorePropertyKey(f.propertyKey) === delKey
+        );
+        const hadSort = localSortsRef.current.some(
+          (s) => normalizeCorePropertyKey(s.propertyKey) === delKey
+        );
+        if (hadFilter || hadSort) {
+          resetPagination();
+        }
+        setLocalFilters((prev) => prev.filter((f) => normalizeCorePropertyKey(f.propertyKey) !== delKey));
+        setLocalSorts((prev) => prev.filter((s) => normalizeCorePropertyKey(s.propertyKey) !== delKey));
+        setLocalVisiblePropertyKeys((prev) => prev.filter((k) => k !== delKey));
+        setLocalConfigJson((prev) => {
+          const nextWidths = prev.columnWidths ? { ...prev.columnWidths } : undefined;
+          if (nextWidths) delete nextWidths[delKey];
+          const nextCalcs = prev.columnCalculations ? { ...prev.columnCalculations } : undefined;
+          if (nextCalcs) delete nextCalcs[delKey];
+          return {
+            ...prev,
+            ...(nextWidths ? { columnWidths: nextWidths } : {}),
+            ...(nextCalcs ? { columnCalculations: nextCalcs } : {})
+          };
+        });
+      }
+      if (localGroupByPropertyId === deletedPropId) {
+        setLocalGroupByPropertyId(null);
       }
       void queryClient.invalidateQueries({ queryKey: ['database', databaseId] });
     },
     onError: (err) => {
       setConfirmDeleteProp(null);
-      setPropsModalError(err instanceof ApiClientError ? err.message : 'Xóa thuộc tính thất bại.');
+      const msg = err instanceof ApiClientError ? err.message : 'Xóa thuộc tính thất bại.';
+      setPropsModalError(msg);
+      if (!showPropsModalRef.current) {
+        setBoardError(msg);
+        useWorkspaceStore.getState().pushToast({ message: msg, variant: 'error' });
+      }
     }
   });
 
@@ -889,9 +1174,22 @@ export function DatabasePage() {
     onSuccess: (res) => {
       setSettingsModalError(null);
       setShowSettingsModal(false);
+      if (workspaceId && userId) {
+        useWorkspaceStore.getState().updateRecentMeta(
+          workspaceId,
+          'database',
+          res.database.id,
+          {
+            title: res.database.name,
+            icon: res.database.icon
+          },
+          userId
+        );
+      }
       void queryClient.invalidateQueries({ queryKey: ['database', databaseId] });
       void queryClient.invalidateQueries({ queryKey: ['space-tree', res.database.spaceId] });
       void queryClient.invalidateQueries({ queryKey: ['all-databases'] });
+      void queryClient.invalidateQueries({ queryKey: ['favorites'] });
       void queryClient.invalidateQueries({ queryKey: ['search'] });
     },
     onError: (err) => {
@@ -902,12 +1200,38 @@ export function DatabasePage() {
   const deleteDatabaseMutation = useMutation({
     mutationFn: () => api.deleteDatabase(databaseId!),
     onSuccess: () => {
+      const deletedDbId = databaseId!;
+      const deletedName = dbQuery.data?.database.name ?? 'Bảng công việc';
       const spaceId = dbQuery.data?.database.spaceId;
+      if (workspaceId && userId) {
+        useWorkspaceStore.getState().removeRecent(workspaceId, 'database', deletedDbId, userId);
+      }
       setShowSettingsModal(false);
       setConfirmDeleteDb(false);
       void queryClient.invalidateQueries({ queryKey: ['space-tree'] });
       void queryClient.invalidateQueries({ queryKey: ['all-databases'] });
+      void queryClient.invalidateQueries({ queryKey: ['trash'] });
+      void queryClient.invalidateQueries({ queryKey: ['favorites'] });
       void queryClient.invalidateQueries({ queryKey: ['search'] });
+      useWorkspaceStore.getState().pushToast({
+        message: `Đã chuyển bảng "${deletedName}" vào thùng rác`,
+        variant: 'info',
+        action: {
+          label: 'Hoàn tác',
+          onClick: async () => {
+            await api.restoreDatabase(deletedDbId);
+            void queryClient.invalidateQueries({ queryKey: ['space-tree'] });
+            void queryClient.invalidateQueries({ queryKey: ['all-databases'] });
+            void queryClient.invalidateQueries({ queryKey: ['trash'] });
+            void queryClient.invalidateQueries({ queryKey: ['favorites'] });
+            void queryClient.invalidateQueries({ queryKey: ['search'] });
+            useWorkspaceStore.getState().pushToast({
+              message: `Đã khôi phục bảng "${deletedName}"`,
+              variant: 'success'
+            });
+          }
+        }
+      });
       navigate(spaceId ? `/spaces/${spaceId}` : '/', { replace: true });
     },
     onError: (err) => {
@@ -920,6 +1244,7 @@ export function DatabasePage() {
       setSearchParams((prev) => {
         const next = new URLSearchParams(prev);
         next.set('item', itemId);
+        next.delete('comment');
         return next;
       });
     },
@@ -930,6 +1255,7 @@ export function DatabasePage() {
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
       next.delete('item');
+      next.delete('comment');
       return next;
     });
   }, [setSearchParams]);
@@ -945,33 +1271,83 @@ export function DatabasePage() {
     });
   }
 
-  async function handleModalCreate(e: React.FormEvent) {
-    e.preventDefault();
-    if (!newTaskTitle.trim()) return;
-    const startIso = normalizeDateOnlyToIso(newTaskStartDate);
-    const dueIso = normalizeDateOnlyToIso(newTaskDueDate);
-    if (startIso && dueIso && Date.parse(startIso) > Date.parse(dueIso)) {
-      setCreateModalError('Ngày bắt đầu không thể sau hạn hoàn thành.');
+  function openPropertiesModal(focusAddInput = false) {
+    setPropsModalError(null);
+    setEditingOptionsPropId(null);
+    const drafts: Record<string, string> = {};
+    for (const p of customProps) drafts[p.key] = p.name;
+    setPropRenameDrafts(drafts);
+    setShowPropsModal(true);
+    if (focusAddInput) {
+      window.requestAnimationFrame(() => {
+        newPropNameInputRef.current?.focus();
+      });
+    }
+  }
+
+  function resolveCreateDefaults() {
+    const defaultStatusKey =
+      defaultStatusFromFilter ||
+      (statusOptions.some((o) => o.key === 'todo')
+        ? 'todo'
+        : (statusOptions[0]?.key ?? 'todo'));
+    const defaultPriorityKey =
+      defaultPriorityFromFilter ||
+      (priorityOptions.some((o) => o.key === 'medium')
+        ? 'medium'
+        : (priorityOptions[0]?.key ?? 'medium'));
+    return {
+      statusKey: defaultStatusKey,
+      priorityKey: defaultPriorityKey,
+      assigneeId: defaultAssigneeFromFilter || null
+    };
+  }
+
+  async function handleInstantCreateTask() {
+    if (!canWrite || !databaseId || createItemMutation.isPending || applyTaskTemplateMutation.isPending) {
       return;
     }
+    setCreateMenuAnchor(null);
+    const defaults = resolveCreateDefaults();
+    try {
+      const res = await createItemMutation.mutateAsync({
+        title: 'Công việc mới',
+        statusKey: defaults.statusKey,
+        priorityKey: defaults.priorityKey,
+        assigneeId: defaults.assigneeId
+      });
+      if (res?.item?.id) {
+        queryClient.setQueryData(['database-item', databaseId, res.item.id], { item: res.item });
+        openSidePeek(res.item.id);
+      }
+    } catch {
+      // Error surfaced via boardError in mutation onError
+    }
+  }
+
+  async function commitTableInlineCreate() {
+    if (tableCreateGuardRef.current) return;
+    const trimmed = tableNewTitle.trim();
+    if (!trimmed) {
+      setTableAddingRow(false);
+      setTableNewTitle('');
+      return;
+    }
+    tableCreateGuardRef.current = true;
+    const defaults = resolveCreateDefaults();
     try {
       await createItemMutation.mutateAsync({
-        title: newTaskTitle.trim(),
-        statusKey: newTaskStatus,
-        priorityKey: newTaskPriority,
-        assigneeId: newTaskAssignee || null,
-        ...(startIso ? { startDate: startIso } : {}),
-        ...(dueIso ? { dueDate: dueIso } : {}),
-        markdown: newTaskMarkdown.trim() || undefined
+        title: trimmed,
+        statusKey: defaults.statusKey,
+        priorityKey: defaults.priorityKey,
+        assigneeId: defaults.assigneeId
       });
-      setNewTaskTitle('');
-      setNewTaskStartDate('');
-      setNewTaskDueDate('');
-      setNewTaskMarkdown('');
-      setCreateModalError(null);
-      setShowCreateModal(false);
+      setTableNewTitle('');
+      setTableAddingRow(false);
     } catch {
-      // Error banner already updated in mutation onError
+      // Error surfaced via boardError
+    } finally {
+      tableCreateGuardRef.current = false;
     }
   }
 
@@ -1000,10 +1376,17 @@ export function DatabasePage() {
     });
   }
 
-  const hasFilters = Boolean(statusFilter || priorityFilter || assigneeFilter || searchText.trim());
+  const handleCopyItemLink = useCallback(async (item: DatabaseItemSummaryDto) => {
+    const url = `${window.location.origin}/databases/${item.databaseId}?item=${item.id}`;
+    const ok = await copyTextToClipboard(url);
+    useWorkspaceStore.getState().pushToast({
+      message: ok ? 'Đã sao chép liên kết' : 'Không thể sao chép liên kết',
+      variant: ok ? 'success' : 'error'
+    });
+  }, []);
+
   const items = dbQuery.data?.items ?? [];
   const members = membersQuery.data?.items ?? [];
-  const memberMap = useMemo(() => new Map(members.map((m) => [m.userId, m])), [members]);
   const totalItems = dbQuery.data?.total ?? items.length;
   const hasPagination =
     Boolean(dbQuery.data?.hasMore) ||
@@ -1011,6 +1394,217 @@ export function DatabasePage() {
     offset > 0 ||
     cursorStack.length > 0 ||
     totalItems > items.length;
+
+  // Prune bulk selection when filtered/paginated/deleted items disappear
+  useEffect(() => {
+    const visibleIds = new Set(items.map((i) => i.id));
+    setSelectedRowIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (visibleIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [items]);
+
+  const resolvedVisibleKeys = useMemo(
+    () => resolveVisiblePropertyKeys(localVisiblePropertyKeys, properties),
+    [localVisiblePropertyKeys, properties]
+  );
+
+  const toggleablePropsCount = useMemo(
+    () => getToggleableProperties(properties, statusOptions, priorityOptions).length,
+    [properties, statusOptions, priorityOptions]
+  );
+
+  const activeGroupBy = useMemo(
+    () =>
+      resolveActiveGroupBy({
+        viewType: activeView,
+        groupByPropertyId: localGroupByPropertyId,
+        properties,
+        statusOptions,
+        priorityOptions,
+        members,
+        items
+      }),
+    [activeView, localGroupByPropertyId, properties, statusOptions, priorityOptions, members, items]
+  );
+
+  const isViewDirty = useMemo(
+    () =>
+      isViewStateDirty(
+        {
+          type: activeView,
+          groupByPropertyId: localGroupByPropertyId,
+          filtersJson: localFilters,
+          sortsJson: localSorts,
+          visiblePropertyKeys: localVisiblePropertyKeys,
+          configJson: localConfigJson
+        },
+        selectedViewObj,
+        properties,
+        statusOptions,
+        priorityOptions
+      ),
+    [
+      activeView,
+      localGroupByPropertyId,
+      localFilters,
+      localSorts,
+      localVisiblePropertyKeys,
+      localConfigJson,
+      selectedViewObj,
+      properties,
+      statusOptions,
+      priorityOptions
+    ]
+  );
+
+  const handleSaveViewForEveryone = useCallback(() => {
+    if (!canWrite || !selectedViewObj) return;
+    const validConfigKeys = new Set<string>([
+      'title',
+      'status',
+      'priority',
+      'assignee',
+      'start_date',
+      'due_date',
+      ...properties.map((p) => p.key)
+    ]);
+    const cleanConfig = sanitizeViewConfig(localConfigJson, validConfigKeys);
+    const serializedVisible = serializeVisiblePropertyKeys(resolvedVisibleKeys, properties);
+    updateViewMutation.mutate({
+      viewId: selectedViewObj.id,
+      body: {
+        type: activeView,
+        groupByPropertyId: localGroupByPropertyId,
+        filtersJson: activeCompleteFilters,
+        sortsJson: activeSorts,
+        visiblePropertyKeys: serializedVisible,
+        configJson: cleanConfig
+      },
+      toastMessage: `Đã lưu chế độ xem "${selectedViewObj.name}" cho mọi người`
+    });
+  }, [
+    canWrite,
+    selectedViewObj,
+    properties,
+    localConfigJson,
+    resolvedVisibleKeys,
+    activeView,
+    localGroupByPropertyId,
+    activeCompleteFilters,
+    activeSorts,
+    updateViewMutation
+  ]);
+
+  const handleRevertViewChanges = useCallback(() => {
+    if (!selectedViewObj) return;
+    applyViewState(selectedViewObj);
+  }, [selectedViewObj, applyViewState]);
+
+  const handleDuplicateActiveView = useCallback(() => {
+    if (!canWrite || !selectedViewObj) return;
+    const validConfigKeys = new Set<string>([
+      'title',
+      'status',
+      'priority',
+      'assignee',
+      'start_date',
+      'due_date',
+      ...properties.map((p) => p.key)
+    ]);
+    const baseName = `${selectedViewObj.name} (bản sao)`.slice(0, 80);
+    createViewMutation.mutate({
+      name: baseName,
+      type: activeView,
+      groupByPropertyId: localGroupByPropertyId,
+      filtersJson: activeCompleteFilters,
+      sortsJson: activeSorts,
+      visiblePropertyKeys: serializeVisiblePropertyKeys(resolvedVisibleKeys, properties),
+      configJson: sanitizeViewConfig(localConfigJson, validConfigKeys)
+    });
+  }, [
+    canWrite,
+    selectedViewObj,
+    properties,
+    activeView,
+    localGroupByPropertyId,
+    activeCompleteFilters,
+    activeSorts,
+    resolvedVisibleKeys,
+    localConfigJson,
+    createViewMutation
+  ]);
+
+  const handleToggleGroupCollapse = useCallback((groupKey: string) => {
+    if (!groupKey.trim()) return;
+    setLocalConfigJson((prev) => {
+      const current = Array.isArray(prev.collapsedGroups) ? prev.collapsedGroups : [];
+      const exists = current.includes(groupKey);
+      const next = exists ? current.filter((k) => k !== groupKey) : [...current, groupKey];
+      return { ...prev, collapsedGroups: next };
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!activeTableCell) return;
+    const target = items.find((i) => i.id === activeTableCell.itemId);
+    if (!target || target.isLocked || !canWrite) {
+      setActiveTableCell(null);
+    }
+  }, [activeTableCell, items, canWrite]);
+
+  const orderedVisibleItemIds = useMemo(() => {
+    if ((activeView === 'board' || activeView === 'list') && activeGroupBy) {
+      const grouped = groupItemsByDescriptor(items, activeGroupBy);
+      const ordered: string[] = [];
+      for (const bucket of activeGroupBy.buckets) {
+        const list = grouped.get(bucket.key) ?? [];
+        if (activeView === 'board' && activeGroupBy.isSystemStatus && activeSorts.length === 0) {
+          list.sort((a, b) => compareFractionalKeys(a.position, b.position));
+        }
+        for (const it of list) ordered.push(it.id);
+      }
+      return ordered;
+    }
+    if (activeView === 'timeline') {
+      const scheduled: Array<{ id: string; startYmd: string; endYmd: string }> = [];
+      const unscheduled: string[] = [];
+      for (const it of items) {
+        const s = extractDateOnlyInput(it.startDate);
+        const d = extractDateOnlyInput(it.dueDate);
+        if (!s && !d) {
+          unscheduled.push(it.id);
+          continue;
+        }
+        const startYmd = s || d;
+        const rawEnd = d || s;
+        const endYmd = rawEnd >= startYmd ? rawEnd : startYmd;
+        scheduled.push({ id: it.id, startYmd, endYmd });
+      }
+      scheduled.sort((a, b) => a.startYmd.localeCompare(b.startYmd) || a.endYmd.localeCompare(b.endYmd));
+      return [...scheduled.map((x) => x.id), ...unscheduled];
+    }
+    return items.map((i) => i.id);
+  }, [activeView, activeGroupBy, items, activeSorts.length]);
+
+  const taskTemplatesList = useMemo(
+    () => (taskTemplatesQuery.data?.items ?? []).filter((t) => t.kind === 'task'),
+    [taskTemplatesQuery.data?.items]
+  );
+  const customTaskTemplates = useMemo(
+    () => taskTemplatesList.filter((t) => !t.isSystem),
+    [taskTemplatesList]
+  );
+  const systemTaskTemplates = useMemo(
+    () => taskTemplatesList.filter((t) => t.isSystem),
+    [taskTemplatesList]
+  );
 
   if (dbQuery.isLoading) {
     return (
@@ -1037,50 +1631,114 @@ export function DatabasePage() {
   const { database } = dbQuery.data;
 
   const hasTimelineView = views.some((v) => v.type === 'timeline');
-  const isViewerTimelinePreview = !hasTimelineView && activeView === 'timeline';
-
-  const viewTabs =
+  const fallbackViews: DatabaseViewDto[] =
     views.length > 0
-      ? views.map((v) => ({
-          key: v.id,
-          label: v.name,
-          type: v.type,
-          active: !isViewerTimelinePreview && selectedViewObj?.id === v.id,
-          onClick: () => handleSelectView(v)
-        }))
+      ? views
       : [
           {
-            key: 'board',
-            label: 'Kanban Board',
-            type: 'board' as DatabaseViewType,
-            active: activeView === 'board',
-            onClick: () => setActiveView('board')
+            id: 'fallback-board',
+            databaseId: database.id,
+            name: 'Kanban Board',
+            type: 'board',
+            groupByPropertyId: null,
+            filtersJson: [],
+            sortsJson: [],
+            visiblePropertyKeys: [],
+            configJson: {},
+            position: 'a0'
           },
           {
-            key: 'table',
-            label: 'Bảng chi tiết',
-            type: 'table' as DatabaseViewType,
-            active: activeView === 'table',
-            onClick: () => setActiveView('table')
+            id: 'fallback-table',
+            databaseId: database.id,
+            name: 'Bảng chi tiết',
+            type: 'table',
+            groupByPropertyId: null,
+            filtersJson: [],
+            sortsJson: [],
+            visiblePropertyKeys: [],
+            configJson: {},
+            position: 'a1'
           },
           {
-            key: 'list',
-            label: 'Danh sách',
-            type: 'list' as DatabaseViewType,
-            active: activeView === 'list',
-            onClick: () => setActiveView('list')
-          },
-          {
-            key: 'timeline',
-            label: 'Timeline',
-            type: 'timeline' as DatabaseViewType,
-            active: activeView === 'timeline',
-            onClick: () => setActiveView('timeline')
+            id: 'fallback-list',
+            databaseId: database.id,
+            name: 'Danh sách',
+            type: 'list',
+            groupByPropertyId: null,
+            filtersJson: [],
+            sortsJson: [],
+            visiblePropertyKeys: [],
+            configJson: {},
+            position: 'a2'
           }
         ];
 
+  const parentSpaceName =
+    cachedSpacesQuery.data?.items?.find((sp) => sp.id === database.spaceId)?.name ?? 'Không gian';
+
+  const handleCopyDatabaseLink = async () => {
+    const ok = await copyTextToClipboard(window.location.href);
+    useWorkspaceStore.getState().pushToast({
+      message: ok ? 'Đã sao chép liên kết' : 'Không thể sao chép liên kết',
+      variant: ok ? 'success' : 'error'
+    });
+  };
+
   return (
-    <div className="flex min-h-full flex-col px-4 py-6 sm:px-8">
+    <div className="flex min-h-full min-w-0 flex-col">
+      <TopBarPortal
+        left={
+          <nav
+            aria-label="Breadcrumb"
+            className="flex min-w-0 items-center gap-1 overflow-hidden text-xs text-muted"
+          >
+            <Link
+              to={`/spaces/${database.spaceId}`}
+              className="max-w-[90px] sm:max-w-[160px] truncate hover:text-ink hover:underline"
+            >
+              {parentSpaceName}
+            </Link>
+            <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-ink">
+              {renderNodeIcon(database.icon, 'database', 'h-3.5 w-3.5 shrink-0 text-accent')}
+              <span className="truncate">{database.name}</span>
+            </span>
+          </nav>
+        }
+        right={
+          <>
+            <button
+              type="button"
+              aria-label={isFavorited ? 'Bỏ yêu thích' : 'Thêm vào yêu thích'}
+              aria-pressed={isFavorited}
+              title={isFavorited ? 'Bỏ yêu thích' : 'Thêm vào yêu thích'}
+              disabled={toggleFavoriteMutation.isPending}
+              onClick={() => toggleFavoriteMutation.mutate(isFavorited)}
+              className={`inline-flex h-9 w-9 sm:h-7 sm:w-7 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-surface-hover ${
+                isFavorited ? 'text-warning' : 'text-muted hover:text-ink'
+              }`}
+            >
+              <Star
+                className="h-4 w-4"
+                strokeWidth={1.7}
+                fill={isFavorited ? 'currentColor' : 'none'}
+                aria-hidden="true"
+              />
+            </button>
+            <button
+              type="button"
+              aria-label="Sao chép liên kết"
+              title="Sao chép liên kết"
+              onClick={() => void handleCopyDatabaseLink()}
+              className="inline-flex h-9 w-9 sm:h-7 sm:w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-hover hover:text-ink"
+            >
+              <Link2 className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />
+            </button>
+          </>
+        }
+      />
+
+      <div className="flex min-w-0 flex-1 flex-col px-4 py-6 sm:px-8">
       {/* Header */}
       <div className="mb-5 flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
@@ -1097,27 +1755,11 @@ export function DatabasePage() {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setShowTemplateGallery(true)}
-              className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-lg border border-line bg-bg px-3 py-2 text-xs font-medium text-ink transition-colors hover:bg-surface-hover"
-            >
-              <LayoutTemplate className="h-3.5 w-3.5 text-muted" strokeWidth={1.6} />
-              <span>Dùng mẫu</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setPropsModalError(null);
-                setEditingOptionsPropId(null);
-                const drafts: Record<string, string> = {};
-                for (const p of customProps) drafts[p.key] = p.name;
-                setPropRenameDrafts(drafts);
-                setShowPropsModal(true);
-              }}
+              onClick={() => openPropertiesModal(false)}
               className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-lg border border-line bg-bg px-3 py-2 text-xs font-medium text-muted transition-colors hover:bg-surface-hover hover:text-ink"
             >
               <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.6} />
-              <span>Thuộc tính</span>
+              <span>Quản lý thuộc tính</span>
             </button>
 
             <button
@@ -1136,250 +1778,226 @@ export function DatabasePage() {
               <span>Cài đặt</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setCreateModalError(null);
-                setNewTaskStartDate('');
-                setNewTaskDueDate('');
-                setShowCreateModal(true);
-              }}
-              className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-lg bg-accent px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-accent-hover"
-            >
-              <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>Tạo Task mới</span>
-            </button>
+            {/* F12 Split Button: "Tạo mới ▾" */}
+            <div className="inline-flex items-stretch rounded-lg bg-accent text-white shadow-xs">
+              <button
+                type="button"
+                disabled={createItemMutation.isPending || applyTaskTemplateMutation.isPending}
+                onClick={() => void handleInstantCreateTask()}
+                className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-l-lg px-3 py-2 text-xs font-semibold transition-colors hover:bg-accent-hover disabled:opacity-60"
+              >
+                <Plus className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                <span>Tạo mới</span>
+              </button>
+              <button
+                type="button"
+                aria-label="Tạo mới từ mẫu"
+                aria-haspopup="menu"
+                aria-expanded={createMenuOpen}
+                onClick={(e) => {
+                  const target = e.currentTarget;
+                  setCreateMenuAnchor((prev) => (prev ? null : target));
+                }}
+                className="inline-flex min-h-[36px] sm:min-h-0 items-center justify-center rounded-r-lg border-l border-white/20 px-2 py-2 transition-colors hover:bg-accent-hover"
+              >
+                <ChevronDown className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
+              </button>
+            </div>
           </div>
         )}
       </div>
 
-      {/* View Switcher + Filter Bar */}
-      <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-line pb-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <div role="tablist" aria-label="Chế độ xem bảng công việc" className="inline-flex flex-wrap items-center gap-1">
-            {viewTabs.map((tab) => {
-              const Icon =
-                tab.type === 'board'
-                  ? Kanban
-                  : tab.type === 'table'
-                    ? Table2
-                    : tab.type === 'timeline'
-                      ? CalendarRange
-                      : List;
-              return (
-                <button
-                  key={tab.key}
-                  role="tab"
-                  type="button"
-                  aria-selected={tab.active}
-                  onClick={tab.onClick}
-                  className={`inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
-                    tab.active
-                      ? 'border-ink text-ink'
-                      : 'border-transparent text-muted hover:bg-surface hover:text-ink rounded-t-md'
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5" strokeWidth={1.6} />
-                  <span>{tab.label}</span>
-                </button>
-              );
-            })}
-            {isViewerTimelinePreview && (
-              <span className="inline-flex items-center gap-1.5 border-b-2 border-ink px-3 py-2 text-xs font-medium text-ink">
-                <CalendarRange className="h-3.5 w-3.5" strokeWidth={1.6} />
-                <span>Timeline (Xem trước)</span>
-              </span>
-            )}
-          </div>
+      {/* M3b F25 Clean Database Toolbar + Unsaved-View Banner */}
+      <DatabaseToolbar
+        views={fallbackViews}
+        selectedViewId={selectedViewObj?.id ?? `fallback-${activeView}`}
+        activeViewType={activeView}
+        canWrite={canWrite}
+        hasTimelineView={hasTimelineView}
+        isCreatingTimeline={createViewMutation.isPending}
+        activeFilterCount={activeCompleteFilters.length}
+        activeSortCount={activeSorts.length}
+        visiblePropertiesCount={resolvedVisibleKeys.length + 1}
+        totalPropertiesCount={toggleablePropsCount + 1}
+        activeGroupLabel={activeGroupBy?.propertyName ?? null}
+        searchText={searchText}
+        isViewDirty={isViewDirty}
+        isSavingView={updateViewMutation.isPending}
+        openPopover={toolbarPopover?.kind ?? null}
+        onSelectView={(view) => {
+          setToolbarPopover(null);
+          if (views.length > 0) {
+            handleSelectView(view);
+          } else {
+            setActiveView(view.type);
+          }
+        }}
+        onOpenViewSettings={(anchorEl) => {
+          if (!selectedViewObj) return;
+          setToolbarPopover((prev) =>
+            prev?.kind === 'view-settings' ? null : { kind: 'view-settings', anchorEl }
+          );
+        }}
+        onOpenCreateView={() => {
+          setToolbarPopover(null);
+          setViewModalError(null);
+          setShowCreateViewModal(true);
+        }}
+        onCreateTimelineView={() => {
+          if (canWrite) {
+            createViewMutation.mutate({ name: 'Timeline', type: 'timeline' });
+          } else {
+            setActiveView('timeline');
+          }
+        }}
+        onToggleFilterPopover={(anchorEl) =>
+          setToolbarPopover((prev) => (prev?.kind === 'filter' ? null : { kind: 'filter', anchorEl }))
+        }
+        onToggleSortPopover={(anchorEl) =>
+          setToolbarPopover((prev) => (prev?.kind === 'sort' ? null : { kind: 'sort', anchorEl }))
+        }
+        onTogglePropertiesPopover={(anchorEl) =>
+          setToolbarPopover((prev) =>
+            prev?.kind === 'properties' ? null : { kind: 'properties', anchorEl }
+          )
+        }
+        onToggleGroupPopover={(anchorEl) =>
+          setToolbarPopover((prev) => (prev?.kind === 'group' ? null : { kind: 'group', anchorEl }))
+        }
+        onResetManualOrder={() => {
+          resetPagination();
+          setLocalSorts([]);
+        }}
+        onChangeSearchText={(next) => {
+          resetPagination();
+          setSearchText(next);
+        }}
+        onSaveViewForEveryone={handleSaveViewForEveryone}
+        onRevertViewChanges={handleRevertViewChanges}
+      />
 
-          {views.length > 0 && !hasTimelineView && !isViewerTimelinePreview && (
-            <button
-              type="button"
-              disabled={canWrite && createViewMutation.isPending}
-              onClick={() => {
-                if (canWrite) {
-                  createViewMutation.mutate({ name: 'Timeline', type: 'timeline' });
-                } else {
-                  setActiveView('timeline');
+      {/* M3b Toolbar Popovers */}
+      {toolbarPopover?.kind === 'view-settings' && selectedViewObj && (
+        <ViewSettingsPopover
+          anchorEl={toolbarPopover.anchorEl}
+          view={selectedViewObj}
+          activeLayout={activeView}
+          canWrite={canWrite}
+          canDelete={views.length > 1}
+          isSaving={updateViewMutation.isPending || createViewMutation.isPending}
+          onRename={(nextName) => {
+            if (!canWrite) return;
+            updateViewMutation.mutate(
+              {
+                viewId: selectedViewObj.id,
+                body: { name: nextName },
+                toastMessage: `Đã đổi tên chế độ xem thành "${nextName}"`
+              },
+              { onSuccess: () => setToolbarPopover(null) }
+            );
+          }}
+          onDuplicate={handleDuplicateActiveView}
+          onChangeLayout={(nextLayout) => {
+            if (!canWrite) return;
+            setActiveView(nextLayout);
+            updateViewMutation.mutate({
+              viewId: selectedViewObj.id,
+              body: { type: nextLayout }
+            });
+            setToolbarPopover(null);
+          }}
+          onRequestDelete={() => {
+            if (!canWrite) return;
+            setConfirmDeleteView(selectedViewObj);
+          }}
+          onClose={() => setToolbarPopover(null)}
+        />
+      )}
+
+      {toolbarPopover?.kind === 'filter' && (
+        <FilterBuilderPopover
+          anchorEl={toolbarPopover.anchorEl}
+          filters={localFilters}
+          properties={properties}
+          statusOptions={statusOptions}
+          priorityOptions={priorityOptions}
+          members={members}
+          onChangeFilters={(nextFilters) => {
+            resetPagination();
+            setLocalFilters(nextFilters);
+          }}
+          onClearFilters={() => {
+            resetPagination();
+            setLocalFilters([]);
+          }}
+          onClose={() => setToolbarPopover(null)}
+        />
+      )}
+
+      {toolbarPopover?.kind === 'sort' && (
+        <SortBuilderPopover
+          anchorEl={toolbarPopover.anchorEl}
+          sorts={localSorts}
+          properties={properties}
+          statusOptions={statusOptions}
+          priorityOptions={priorityOptions}
+          onChangeSorts={(nextSorts) => {
+            resetPagination();
+            setLocalSorts(nextSorts);
+          }}
+          onResetManualOrder={() => {
+            resetPagination();
+            setLocalSorts([]);
+          }}
+          onClose={() => setToolbarPopover(null)}
+        />
+      )}
+
+      {toolbarPopover?.kind === 'properties' && (
+        <PropertiesVisibilityPopover
+          anchorEl={toolbarPopover.anchorEl}
+          properties={properties}
+          statusOptions={statusOptions}
+          priorityOptions={priorityOptions}
+          visiblePropertyKeys={localVisiblePropertyKeys}
+          canWrite={canWrite}
+          onChangeVisibleKeys={(nextKeys) => setLocalVisiblePropertyKeys(nextKeys)}
+          onOpenManageProperties={canWrite ? () => openPropertiesModal(false) : undefined}
+          onClose={() => setToolbarPopover(null)}
+        />
+      )}
+
+      {toolbarPopover?.kind === 'group' && (
+        <GroupByPopover
+          anchorEl={toolbarPopover.anchorEl}
+          viewType={activeView}
+          properties={properties}
+          groupByPropertyId={localGroupByPropertyId}
+          hideEmptyGroups={Boolean(localConfigJson.hideEmptyGroups)}
+          hasCollapsedGroups={(localConfigJson.collapsedGroups?.length ?? 0) > 0}
+          onChangeGroupBy={(nextPropId) => {
+            setLocalGroupByPropertyId(nextPropId);
+            setLocalConfigJson((prev) => ({ ...prev, collapsedGroups: [] }));
+          }}
+          onToggleHideEmptyGroups={(next) => {
+            setLocalConfigJson((prev) => ({ ...prev, hideEmptyGroups: next }));
+          }}
+          onCollapseAllGroups={
+            activeGroupBy
+              ? () => {
+                  setLocalConfigJson((prev) => ({
+                    ...prev,
+                    collapsedGroups: activeGroupBy.buckets.map((b) => b.key)
+                  }));
                 }
-              }}
-              className="inline-flex min-h-[32px] sm:min-h-0 items-center gap-1 rounded-md border border-dashed border-border-ui/70 bg-surface px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:border-accent hover:bg-accent-soft hover:text-accent disabled:opacity-50"
-            >
-              <CalendarRange className="h-3.5 w-3.5" strokeWidth={1.6} />
-              <span>+ Timeline</span>
-            </button>
-          )}
-
-          {canWrite && (
-            <div className="flex flex-wrap items-center gap-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setViewModalError(null);
-                  setShowCreateViewModal(true);
-                }}
-                className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1 rounded-md border border-line px-2.5 sm:px-2 py-1.5 sm:py-1 text-xs font-medium text-muted transition-colors hover:bg-surface-hover hover:text-ink"
-              >
-                <Plus className="h-3 w-3" strokeWidth={1.6} />
-                <span>Tạo view</span>
-              </button>
-              {selectedViewObj && (
-                <>
-                  <button
-                    type="button"
-                    disabled={updateViewMutation.isPending}
-                    onClick={() => updateViewMutation.mutate(selectedViewObj)}
-                    className="inline-flex min-h-[36px] sm:min-h-0 items-center rounded-md border border-line px-2.5 sm:px-2 py-1.5 sm:py-1 text-xs font-medium text-muted transition-colors hover:bg-surface-hover hover:text-ink disabled:opacity-40"
-                  >
-                    Lưu view
-                  </button>
-                  <button
-                    type="button"
-                    disabled={views.length <= 1 || deleteViewMutation.isPending}
-                    onClick={() => setConfirmDeleteView(selectedViewObj)}
-                    className="inline-flex min-h-[36px] sm:min-h-0 items-center rounded-md border border-line px-2.5 sm:px-2 py-1.5 sm:py-1 text-xs font-medium text-muted transition-colors hover:border-danger/40 hover:text-danger disabled:opacity-40"
-                  >
-                    Xóa view
-                  </button>
-                </>
-              )}
-            </div>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative max-w-full">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-            <input
-              type="text"
-              aria-label="Lọc task theo từ khóa"
-              value={searchText}
-              onChange={(e) => {
-                resetPagination();
-                setSearchText(e.target.value);
-              }}
-              placeholder="Lọc nhanh..."
-              className="min-h-[36px] sm:min-h-0 w-40 max-w-full rounded-lg border border-line bg-bg py-1.5 pl-8 pr-2.5 text-xs text-ink placeholder:text-muted focus:border-accent focus:outline-none sm:w-48"
-            />
-          </div>
-
-          <select
-            aria-label="Lọc theo trạng thái"
-            value={statusFilter}
-            onChange={(e) => {
-              resetPagination();
-              setStatusFilter(e.target.value);
-            }}
-            className="min-h-[36px] sm:min-h-0 max-w-full rounded-lg border border-line bg-bg px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
-          >
-            <option value="">Tất cả trạng thái</option>
-            {statusOptions.map((s) => (
-              <option key={s.key} value={s.key}>
-                {s.label}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Lọc theo độ ưu tiên"
-            value={priorityFilter}
-            onChange={(e) => {
-              resetPagination();
-              setPriorityFilter(e.target.value);
-            }}
-            className="min-h-[36px] sm:min-h-0 max-w-full rounded-lg border border-line bg-bg px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
-          >
-            <option value="">Tất cả ưu tiên</option>
-            {priorityOptions.map((p) => (
-              <option key={p.key} value={p.key}>
-                {p.label}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Lọc theo người phụ trách"
-            value={assigneeFilter}
-            onChange={(e) => {
-              resetPagination();
-              setAssigneeFilter(e.target.value);
-            }}
-            className="min-h-[36px] sm:min-h-0 max-w-full rounded-lg border border-line bg-bg px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
-          >
-            <option value="">Tất cả thành viên</option>
-            {members.map((m) => (
-              <option key={m.userId} value={m.userId}>
-                {m.displayName}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Sắp xếp"
-            value={sortBy}
-            onChange={(e) => {
-              const nextSort = e.target.value;
-              resetPagination();
-              setSortBy(nextSort);
-              setSortDir(getDefaultSortDir(nextSort));
-            }}
-            className="min-h-[36px] sm:min-h-0 max-w-full rounded-lg border border-line bg-bg px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
-          >
-            <option value="position">Thứ tự cột</option>
-            <option value="updatedAt">Cập nhật gần nhất</option>
-            <option value="priority">Độ ưu tiên</option>
-            <option value="title">Tiêu đề A-Z</option>
-            <option value="dueDate">Hạn hoàn thành</option>
-          </select>
-
-          {sortBy !== 'position' && (
-            <button
-              type="button"
-              aria-label="Đảo chiều sắp xếp"
-              title={sortDir === 'desc' ? 'Đang giảm dần — nhấn để tăng dần' : 'Đang tăng dần — nhấn để giảm dần'}
-              onClick={() => {
-                resetPagination();
-                setSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'));
-              }}
-              className="inline-flex h-9 w-9 sm:h-7 sm:w-7 items-center justify-center rounded-lg border border-line bg-bg text-muted hover:bg-surface-hover hover:text-ink"
-            >
-              {sortDir === 'desc' ? <ArrowDown className="h-3.5 w-3.5" /> : <ArrowUp className="h-3.5 w-3.5" />}
-            </button>
-          )}
-
-          {activeView === 'board' && sortBy !== 'position' && (
-            <button
-              type="button"
-              onClick={() => {
-                resetPagination();
-                setSortBy('position');
-                setSortDir('asc');
-              }}
-              className="rounded-lg border border-accent/40 bg-accent-soft px-2.5 py-1.5 text-xs font-semibold text-accent hover:bg-accent hover:text-white"
-            >
-              Về thứ tự cột
-            </button>
-          )}
-
-          {hasFilters && (
-            <button
-              type="button"
-              onClick={() => {
-                resetPagination();
-                setSearchText('');
-                setDebouncedSearchText('');
-                setStatusFilter('');
-                setPriorityFilter('');
-                setAssigneeFilter('');
-              }}
-              className="inline-flex items-center gap-1 rounded-lg border border-line px-2 py-1.5 text-xs font-medium text-muted hover:text-ink"
-            >
-              <X className="h-3.5 w-3.5" />
-              <span>Xóa lọc</span>
-            </button>
-          )}
-        </div>
-      </div>
+              : undefined
+          }
+          onExpandAllGroups={() => {
+            setLocalConfigJson((prev) => ({ ...prev, collapsedGroups: [] }));
+          }}
+          onClose={() => setToolbarPopover(null)}
+        />
+      )}
 
       {boardError && (
         <div role="alert" className="mb-4 flex items-center justify-between gap-2 rounded-lg border border-danger/30 bg-danger-soft px-3.5 py-2 text-xs text-danger">
@@ -1394,16 +2012,26 @@ export function DatabasePage() {
       )}
 
       {/* Active View Renderer */}
-      <div className="min-h-0 flex-1">
+      <div className="min-h-0 min-w-0 flex-1">
         {activeView === 'board' && (
           <KanbanBoard
             items={items}
             statusOptions={statusOptions}
             priorityOptions={priorityOptions}
+            properties={properties}
+            members={members}
+            visiblePropertyKeys={resolvedVisibleKeys}
+            activeGroupBy={activeGroupBy}
+            collapsedGroups={localConfigJson.collapsedGroups ?? []}
+            hideEmptyGroups={Boolean(localConfigJson.hideEmptyGroups)}
+            onToggleGroupCollapse={handleToggleGroupCollapse}
+            onShowEmptyGroups={() =>
+              setLocalConfigJson((prev) => ({ ...prev, hideEmptyGroups: false }))
+            }
             canWrite={canWrite}
-            dndDisabled={sortBy !== 'position'}
+            dndDisabled={activeSorts.length > 0}
             sortHint={
-              sortBy !== 'position'
+              activeSorts.length > 0
                 ? 'Kéo thả Kanban tạm khóa khi sắp xếp theo tiêu chí khác. Chọn "Về thứ tự cột" để bật lại.'
                 : undefined
             }
@@ -1411,7 +2039,43 @@ export function DatabasePage() {
             onQuickCreate={async (title, statusKey) => {
               await createItemMutation.mutateAsync({ title, statusKey, priorityKey: 'medium' });
             }}
+            onQuickCreateInBucket={async (title, bucket) => {
+              if (!activeGroupBy) {
+                await createItemMutation.mutateAsync({
+                  title,
+                  statusKey: bucket.key,
+                  priorityKey: 'medium'
+                });
+                return;
+              }
+              const defaults = resolveCreateDefaults();
+              const payload = buildQuickCreatePayloadForBucket(
+                title,
+                activeGroupBy,
+                bucket,
+                defaults.statusKey,
+                defaults.priorityKey
+              );
+              await createItemMutation.mutateAsync(payload);
+            }}
             onMoveItem={(payload) => moveItemMutation.mutate(payload)}
+            onMoveToGroup={(item, targetBucket) => {
+              if (!activeGroupBy) return;
+              const patch = buildGroupPatchForDrop(item, activeGroupBy, targetBucket);
+              if (!patch) return;
+              inlinePatchMutation.mutate({ itemId: item.id, ...patch });
+            }}
+            onOpenFullPage={(item) => navigate(`/pages/${item.pageId}`)}
+            onChangeStatus={(item, nextStatusKey) =>
+              moveItemMutation.mutate({
+                itemId: item.id,
+                statusKey: nextStatusKey,
+                beforeItemId: null,
+                afterItemId: null
+              })
+            }
+            onCopyLink={(item) => void handleCopyItemLink(item)}
+            onDeleteItem={(item) => deleteItemMutation.mutate(item)}
           />
         )}
 
@@ -1420,7 +2084,14 @@ export function DatabasePage() {
             items={items}
             statusOptions={statusOptions}
             priorityOptions={priorityOptions}
+            properties={properties}
+            members={members}
+            visiblePropertyKeys={resolvedVisibleKeys}
             canWrite={canWrite}
+            showTable={localConfigJson.timelineShowTable ?? true}
+            onToggleShowTable={(next) =>
+              setLocalConfigJson((prev) => ({ ...prev, timelineShowTable: next }))
+            }
             onSelectItem={openSidePeek}
             onScheduleItem={
               canWrite
@@ -1437,524 +2108,213 @@ export function DatabasePage() {
         )}
 
         {activeView === 'table' && (
-          <div className="overflow-x-auto rounded-xl border border-line bg-bg">
-            <table className="w-full min-w-[780px] border-collapse text-left text-sm">
-              <thead>
-                <tr className="border-b border-line bg-surface text-xs font-medium text-muted">
-                  <th className="px-4 py-3">Tên công việc</th>
-                  <th className="px-4 py-3">Trạng thái</th>
-                  <th className="px-4 py-3">Độ ưu tiên</th>
-                  <th className="px-4 py-3">Người phụ trách</th>
-                  <th className="px-4 py-3">Ngày bắt đầu</th>
-                  <th className="px-4 py-3">Hạn hoàn thành</th>
-                  {customProps.map((prop) => (
-                    <th key={prop.id} className="px-4 py-3">
-                      {prop.name}
-                    </th>
-                  ))}
-                  <th className="px-4 py-3 text-right">Thảo luận</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {items.length === 0 ? (
-                  <tr>
-                    <td colSpan={7 + customProps.length} className="px-4 py-10 text-center text-sm text-muted">
-                      <Filter className="mx-auto mb-2 h-5 w-5 opacity-50" />
-                      Không có task nào phù hợp bộ lọc hiện tại.
-                    </td>
-                  </tr>
-                ) : (
-                  items.map((item) => {
-                    const st = statusMap.get(item.statusKey);
-                    const pr = priorityMap.get(item.priorityKey);
-                    const isRowPending = pendingItemIds.has(item.id);
-                    const rowDisabled = item.isLocked || isRowPending;
-                    const customMap = extractCustomValuesMap(item.customValues, properties);
-
-                    return (
-                      <tr key={item.id} className="hover:bg-surface/80">
-                        <td className="px-4 py-3">
-                          {editingTitleItemId === item.id ? (
-                            <input
-                              autoFocus
-                              type="text"
-                              aria-label={`Nhập tiêu đề cho ${item.title}`}
-                              value={editingTitleDraft}
-                              onChange={(e) => setEditingTitleDraft(e.target.value)}
-                              onBlur={() => commitInlineTitle(item)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.preventDefault();
-                                  commitInlineTitle(item);
-                                } else if (e.key === 'Escape') {
-                                  e.preventDefault();
-                                  setEditingTitleItemId(null);
-                                }
-                              }}
-                              className="w-full rounded border border-accent bg-bg px-2 py-1 text-sm font-medium text-ink focus:outline-none"
-                            />
-                          ) : (
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => openSidePeek(item.id)}
-                                onDoubleClick={() => {
-                                  if (canWrite && !rowDisabled) {
-                                    setEditingTitleItemId(item.id);
-                                    setEditingTitleDraft(item.title);
-                                  }
-                                }}
-                                className="flex items-center gap-2 text-left font-medium text-ink hover:text-accent"
-                              >
-                                <span>{item.title}</span>
-                                {item.isLocked && <Lock className="h-3.5 w-3.5 text-warning" />}
-                              </button>
-                              {canWrite && !rowDisabled && (
-                                <button
-                                  type="button"
-                                  aria-label={`Sửa tiêu đề cho ${item.title}`}
-                                  onClick={() => {
-                                    setEditingTitleItemId(item.id);
-                                    setEditingTitleDraft(item.title);
-                                  }}
-                                  className="inline-flex h-9 w-9 sm:h-7 sm:w-7 shrink-0 items-center justify-center rounded text-muted hover:bg-surface-hover hover:text-ink"
-                                >
-                                  <Edit3 className="h-3 w-3" />
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </td>
-
-                        <td className="px-4 py-3">
-                          {canWrite && !item.isLocked ? (
-                            <select
-                              aria-label={`Đổi trạng thái cho ${item.title}`}
-                              disabled={rowDisabled}
-                              value={item.statusKey}
-                              onChange={(e) =>
-                                inlinePatchMutation.mutate({
-                                  itemId: item.id,
-                                  rowVersion: item.rowVersion,
-                                  statusKey: e.target.value
-                                })
-                              }
-                              className="rounded border border-line bg-bg px-2 py-1 text-xs text-ink disabled:opacity-50"
-                            >
-                              {statusOptions.map((opt) => (
-                                <option key={opt.key} value={opt.key}>
-                                  {opt.label}
-                                </option>
-                              ))}
-                            </select>
-                          ) : (
-                            <Badge color={st?.color ?? 'slate'}>{st?.label ?? item.statusKey}</Badge>
-                          )}
-                        </td>
-
-                        <td className="px-4 py-3">
-                          {canWrite && !item.isLocked ? (
-                            <select
-                              aria-label={`Đổi ưu tiên cho ${item.title}`}
-                              disabled={rowDisabled}
-                              value={item.priorityKey}
-                              onChange={(e) =>
-                                inlinePatchMutation.mutate({
-                                  itemId: item.id,
-                                  rowVersion: item.rowVersion,
-                                  priorityKey: e.target.value
-                                })
-                              }
-                              className="rounded border border-line bg-bg px-2 py-1 text-xs text-ink disabled:opacity-50"
-                            >
-                              {priorityOptions.map((opt) => (
-                                <option key={opt.key} value={opt.key}>
-                                  {opt.label}
-                                </option>
-                              ))}
-                            </select>
-                          ) : (
-                            <Badge color={pr?.color ?? 'slate'}>{pr?.label ?? item.priorityKey}</Badge>
-                          )}
-                        </td>
-
-                        <td className="px-4 py-3 text-xs text-ink">
-                          {canWrite && !item.isLocked ? (
-                            <select
-                              aria-label={`Đổi người phụ trách cho ${item.title}`}
-                              disabled={rowDisabled}
-                              value={item.assigneeId ?? ''}
-                              onChange={(e) =>
-                                inlinePatchMutation.mutate({
-                                  itemId: item.id,
-                                  rowVersion: item.rowVersion,
-                                  assigneeId: e.target.value ? e.target.value : null
-                                })
-                              }
-                              className="rounded border border-line bg-bg px-2 py-1 text-xs text-ink disabled:opacity-50"
-                            >
-                              <option value="">Chưa gán</option>
-                              {members.map((m) => (
-                                <option key={m.userId} value={m.userId}>
-                                  {m.displayName}
-                                </option>
-                              ))}
-                            </select>
-                          ) : item.assignee ? (
-                            <span className="inline-flex items-center gap-1.5">
-                              <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-accent-soft text-[10px] font-semibold text-accent">
-                                {getInitials(item.assignee.displayName)}
-                              </span>
-                              <span>{item.assignee.displayName}</span>
-                            </span>
-                          ) : (
-                            <span className="text-muted">—</span>
-                          )}
-                        </td>
-
-                        <td className="px-4 py-3 text-xs text-muted tabular-nums">
-                          {canWrite && !item.isLocked ? (
-                            <input
-                              type="date"
-                              aria-label={`Đổi ngày bắt đầu cho ${item.title}`}
-                              disabled={rowDisabled}
-                              value={extractDateOnlyInput(item.startDate)}
-                              onChange={(e) => {
-                                const nextStart = normalizeDateOnlyToIso(e.target.value);
-                                if (nextStart && item.dueDate && Date.parse(nextStart) > Date.parse(item.dueDate)) {
-                                  setBoardError('Ngày bắt đầu không thể sau hạn hoàn thành.');
-                                  return;
-                                }
-                                setBoardError(null);
-                                inlinePatchMutation.mutate({
-                                  itemId: item.id,
-                                  rowVersion: item.rowVersion,
-                                  startDate: nextStart
-                                });
-                              }}
-                              className="rounded border border-line bg-bg px-2 py-1 text-xs text-ink disabled:opacity-50"
-                            />
-                          ) : item.startDate ? (
-                            formatDateOnlyVi(item.startDate)
-                          ) : (
-                            '—'
-                          )}
-                        </td>
-
-                        <td className="px-4 py-3 text-xs text-muted tabular-nums">
-                          {canWrite && !item.isLocked ? (
-                            <input
-                              type="date"
-                              aria-label={`Đổi hạn hoàn thành cho ${item.title}`}
-                              disabled={rowDisabled}
-                              value={extractDateOnlyInput(item.dueDate)}
-                              onChange={(e) => {
-                                const nextDue = normalizeDateOnlyToIso(e.target.value);
-                                if (nextDue && item.startDate && Date.parse(item.startDate) > Date.parse(nextDue)) {
-                                  setBoardError('Hạn hoàn thành phải từ ngày bắt đầu trở đi.');
-                                  return;
-                                }
-                                setBoardError(null);
-                                inlinePatchMutation.mutate({
-                                  itemId: item.id,
-                                  rowVersion: item.rowVersion,
-                                  dueDate: nextDue
-                                });
-                              }}
-                              className="rounded border border-line bg-bg px-2 py-1 text-xs text-ink disabled:opacity-50"
-                            />
-                          ) : item.dueDate ? (
-                            formatDateOnlyVi(item.dueDate)
-                          ) : (
-                            '—'
-                          )}
-                        </td>
-
-                        {customProps.map((prop) => {
-                          const val = customMap[prop.key];
-                          if (!canWrite || item.isLocked) {
-                            if (prop.type === 'checkbox') {
-                              return (
-                                <td key={prop.id} className="px-4 py-3 text-xs text-muted">
-                                  {val ? 'Có' : 'Không'}
-                                </td>
-                              );
-                            }
-                            if (prop.type === 'person') {
-                              const person = typeof val === 'string' ? memberMap.get(val) : undefined;
-                              return (
-                                <td key={prop.id} className="px-4 py-3 text-xs text-ink">
-                                  {person ? (
-                                    <span className="inline-flex items-center gap-1.5">
-                                      <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-accent-soft text-[10px] font-semibold text-accent">
-                                        {getInitials(person.displayName)}
-                                      </span>
-                                      <span>{person.displayName}</span>
-                                    </span>
-                                  ) : (
-                                    <span className="text-muted">—</span>
-                                  )}
-                                </td>
-                              );
-                            }
-                            if (prop.type === 'select' || prop.type === 'status') {
-                              const opts = prop.configJson.options ?? [];
-                              const matched = typeof val === 'string' ? opts.find((o) => o.key === val) : undefined;
-                              return (
-                                <td key={prop.id} className="px-4 py-3 text-xs">
-                                  {matched ? (
-                                    <Badge color={matched.color}>{matched.label}</Badge>
-                                  ) : typeof val === 'string' && val ? (
-                                    <Badge color="slate">{val}</Badge>
-                                  ) : (
-                                    <span className="text-muted">—</span>
-                                  )}
-                                </td>
-                              );
-                            }
-                            if (prop.type === 'multi_select') {
-                              const opts = prop.configJson.options ?? [];
-                              const selectedKeys = Array.isArray(val) ? val : [];
-                              return (
-                                <td key={prop.id} className="px-4 py-3 text-xs">
-                                  {selectedKeys.length === 0 ? (
-                                    <span className="text-muted">—</span>
-                                  ) : (
-                                    <div className="flex flex-wrap gap-1">
-                                      {selectedKeys.map((k) => {
-                                        const opt = opts.find((o) => o.key === k);
-                                        return (
-                                          <Badge key={k} color={opt?.color ?? 'slate'}>
-                                            {opt?.label ?? k}
-                                          </Badge>
-                                        );
-                                      })}
-                                    </div>
-                                  )}
-                                </td>
-                              );
-                            }
-                            if (prop.type === 'date') {
-                              const formatted = typeof val === 'string' ? formatDateOnlyVi(val) : '';
-                              return (
-                                <td key={prop.id} className="px-4 py-3 text-xs text-muted">
-                                  {formatted || '—'}
-                                </td>
-                              );
-                            }
-                            if (prop.type === 'url' && typeof val === 'string' && val && isSafeLinkUrl(val)) {
-                              return (
-                                <td key={prop.id} className="px-4 py-3 text-xs">
-                                  <a
-                                    href={val}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="text-accent underline hover:opacity-80"
-                                  >
-                                    {val}
-                                  </a>
-                                </td>
-                              );
-                            }
-                            const display =
-                              val !== null && val !== undefined && val !== '' ? String(val) : '—';
-                            return (
-                              <td key={prop.id} className="px-4 py-3 text-xs text-muted">
-                                {display}
-                              </td>
-                            );
-                          }
-
-                          if (prop.type === 'checkbox') {
-                            return (
-                              <td key={prop.id} className="px-4 py-3">
-                                <input
-                                  type="checkbox"
-                                  aria-label={`${prop.name} cho ${item.title}`}
-                                  disabled={rowDisabled}
-                                  checked={Boolean(val)}
-                                  onChange={(e) => commitTableCustomValue(item, prop, e.target.checked)}
-                                  className="h-4 w-4 accent-accent"
-                                />
-                              </td>
-                            );
-                          }
-
-                          if (prop.type === 'select' || prop.type === 'status') {
-                            const opts = prop.configJson.options ?? [];
-                            return (
-                              <td key={prop.id} className="px-4 py-3">
-                                <select
-                                  aria-label={`${prop.name} cho ${item.title}`}
-                                  disabled={rowDisabled}
-                                  value={typeof val === 'string' ? val : ''}
-                                  onChange={(e) => commitTableCustomValue(item, prop, e.target.value || null)}
-                                  className="rounded border border-line bg-bg px-2 py-1 text-xs text-ink disabled:opacity-50"
-                                >
-                                  <option value="">—</option>
-                                  {opts.map((opt) => (
-                                    <option key={opt.key} value={opt.key}>
-                                      {opt.label}
-                                    </option>
-                                  ))}
-                                </select>
-                              </td>
-                            );
-                          }
-
-                          if (prop.type === 'multi_select') {
-                            const opts = prop.configJson.options ?? [];
-                            const selected = Array.isArray(val) ? val : [];
-                            return (
-                              <td key={prop.id} className="px-4 py-3">
-                                <div className="flex flex-wrap gap-1">
-                                  {opts.map((opt) => {
-                                    const active = selected.includes(opt.key);
-                                    return (
-                                      <button
-                                        key={opt.key}
-                                        type="button"
-                                        disabled={rowDisabled}
-                                        aria-pressed={active}
-                                        onClick={() => {
-                                          const next = active
-                                            ? selected.filter((k) => k !== opt.key)
-                                            : [...selected, opt.key];
-                                          commitTableCustomValue(item, prop, next);
-                                        }}
-                                        className={`rounded-full border px-2 py-0.5 text-[11px] ${
-                                          active
-                                            ? 'border-accent bg-accent-soft text-accent'
-                                            : 'border-line bg-bg text-muted'
-                                        }`}
-                                      >
-                                        {opt.label}
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              </td>
-                            );
-                          }
-
-                          if (prop.type === 'person') {
-                            return (
-                              <td key={prop.id} className="px-4 py-3">
-                                <select
-                                  aria-label={`${prop.name} cho ${item.title}`}
-                                  disabled={rowDisabled}
-                                  value={typeof val === 'string' ? val : ''}
-                                  onChange={(e) => commitTableCustomValue(item, prop, e.target.value || null)}
-                                  className="rounded border border-line bg-bg px-2 py-1 text-xs text-ink disabled:opacity-50"
-                                >
-                                  <option value="">—</option>
-                                  {members.map((m) => (
-                                    <option key={m.userId} value={m.userId}>
-                                      {m.displayName}
-                                    </option>
-                                  ))}
-                                </select>
-                              </td>
-                            );
-                          }
-
-                          if (prop.type === 'date') {
-                            return (
-                              <td key={prop.id} className="px-4 py-3">
-                                <input
-                                  type="date"
-                                  aria-label={`${prop.name} cho ${item.title}`}
-                                  disabled={rowDisabled}
-                                  value={typeof val === 'string' ? extractDateOnlyInput(val) : ''}
-                                  onChange={(e) =>
-                                    commitTableCustomValue(
-                                      item,
-                                      prop,
-                                      normalizeDateOnlyToIso(e.target.value)
-                                    )
-                                  }
-                                  className="rounded border border-line bg-bg px-2 py-1 text-xs text-ink disabled:opacity-50"
-                                />
-                              </td>
-                            );
-                          }
-
-                          const initialStr = val === null || val === undefined ? '' : String(val);
-                          return (
-                            <td key={prop.id} className="px-4 py-3">
-                              <TableCustomInputCell
-                                key={`${item.id}-${prop.key}`}
-                                item={item}
-                                prop={prop}
-                                initialStr={initialStr}
-                                rowDisabled={rowDisabled}
-                                onCommit={(nextVal) => commitTableCustomValue(item, prop, nextVal)}
-                                onValidationError={(msg) => setBoardError(msg)}
-                              />
-                            </td>
-                          );
-                        })}
-
-                        <td className="px-4 py-3 text-right text-xs text-muted">
-                          <span className="inline-flex items-center gap-1">
-                            <MessageSquare className="h-3.5 w-3.5" />
-                            {item.openCommentCount}
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
+          <DatabaseTableView
+            databaseId={database.id}
+            items={items}
+            properties={properties}
+            statusOptions={statusOptions}
+            priorityOptions={priorityOptions}
+            members={members}
+            visiblePropertyKeys={resolvedVisibleKeys}
+            sorts={activeSorts}
+            columnWidths={localConfigJson.columnWidths ?? {}}
+            columnCalculations={localConfigJson.columnCalculations ?? {}}
+            canWrite={canWrite}
+            pendingItemIds={pendingItemIds}
+            activeTableCell={activeTableCell}
+            onToggleCellPopover={(itemId, colKey, anchorEl) => {
+              setActiveTableCell((prev) =>
+                prev?.itemId === itemId && prev?.colKey === colKey
+                  ? null
+                  : { itemId, colKey, anchorEl }
+              );
+            }}
+            editingTitleItemId={editingTitleItemId}
+            editingTitleDraft={editingTitleDraft}
+            onStartEditTitle={(item) => {
+              setEditingTitleItemId(item.id);
+              setEditingTitleDraft(item.title);
+            }}
+            onChangeTitleDraft={setEditingTitleDraft}
+            onCommitInlineTitle={commitInlineTitle}
+            onCancelInlineTitle={() => setEditingTitleItemId(null)}
+            onCommitCustomValue={commitTableCustomValue}
+            onValidationError={(msg) => setBoardError(msg)}
+            onSelectItem={openSidePeek}
+            onOpenAddProperty={() => openPropertiesModal(true)}
+            tableAddingRow={tableAddingRow}
+            tableNewTitle={tableNewTitle}
+            onStartTableInlineCreate={() => {
+              tableCreateGuardRef.current = false;
+              setTableNewTitle('');
+              setTableAddingRow(true);
+            }}
+            onChangeTableNewTitle={setTableNewTitle}
+            onCommitTableInlineCreate={commitTableInlineCreate}
+            onCancelTableInlineCreate={() => {
+              tableCreateGuardRef.current = true;
+              setTableAddingRow(false);
+              setTableNewTitle('');
+              queueMicrotask(() => {
+                tableCreateGuardRef.current = false;
+              });
+            }}
+            onChangeColumnWidth={(colKey, widthPx) => {
+              setLocalConfigJson((prev) => ({
+                ...prev,
+                columnWidths: {
+                  ...(prev.columnWidths ?? {}),
+                  [colKey]: clampColumnWidth(widthPx)
+                }
+              }));
+            }}
+            onResetColumnWidth={(colKey) => {
+              setLocalConfigJson((prev) => {
+                if (!prev.columnWidths || !(colKey in prev.columnWidths)) return prev;
+                const nextWidths = { ...prev.columnWidths };
+                delete nextWidths[colKey];
+                return { ...prev, columnWidths: nextWidths };
+              });
+            }}
+            onChangeColumnCalculation={(colKey, mode: DatabaseColumnCalculation) => {
+              setLocalConfigJson((prev) => {
+                const nextCalcs = { ...(prev.columnCalculations ?? {}) };
+                if (mode === 'none') {
+                  delete nextCalcs[colKey];
+                } else {
+                  nextCalcs[colKey] = mode;
+                }
+                return { ...prev, columnCalculations: nextCalcs };
+              });
+            }}
+            onSortColumn={(colKey, direction) => {
+              resetPagination();
+              setLocalSorts([{ propertyKey: colKey, direction }]);
+            }}
+            onHideColumn={(colKey) => {
+              const nextVisible = resolvedVisibleKeys.filter((k) => k !== colKey);
+              setLocalVisiblePropertyKeys(serializeVisiblePropertyKeys(nextVisible, properties));
+            }}
+            onRenameProperty={(propertyId, nextName) => {
+              if (!canWrite) return;
+              return updatePropertyMutation.mutateAsync({ propertyId, name: nextName });
+            }}
+            onRequestDeleteProperty={(prop) => {
+              if (!canWrite) return;
+              setConfirmDeleteProp(prop);
+            }}
+            selectedRowIds={selectedRowIds}
+            onChangeSelectedRowIds={setSelectedRowIds}
+            onBulkUpdateStatus={(itemIds, statusKey) => {
+              if (!canWrite) return;
+              bulkUpdateMutation.mutate({ itemIds, statusKey });
+            }}
+            onBulkUpdatePriority={(itemIds, priorityKey) => {
+              if (!canWrite) return;
+              bulkUpdateMutation.mutate({ itemIds, priorityKey });
+            }}
+            onBulkUpdateAssignee={(itemIds, assigneeId) => {
+              if (!canWrite) return;
+              bulkUpdateMutation.mutate({ itemIds, assigneeId });
+            }}
+            onRequestBulkDelete={(itemIds) => {
+              if (!canWrite) return;
+              setConfirmBulkDeleteIds(itemIds);
+            }}
+            isBulkPending={bulkUpdateMutation.isPending || bulkDeleteMutation.isPending}
+          />
         )}
 
         {activeView === 'list' && (
-          <div className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-bg">
-            {items.length === 0 ? (
-              <div className="px-4 py-10 text-center text-sm text-muted">Chưa có task nào.</div>
-            ) : (
-              items.map((item) => {
-                const st = statusMap.get(item.statusKey);
-                const pr = priorityMap.get(item.priorityKey);
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => openSidePeek(item.id)}
-                    className="flex w-full flex-wrap items-center justify-between gap-3 px-4 py-3 text-left hover:bg-surface"
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <Badge color={st?.color ?? 'slate'}>{st?.label ?? item.statusKey}</Badge>
-                      <span className="truncate text-sm font-medium text-ink">{item.title}</span>
-                      {item.isLocked && <Lock className="h-3.5 w-3.5 shrink-0 text-warning" />}
-                    </div>
-                    <div className="flex items-center gap-3 text-xs text-muted tabular-nums">
-                      <Badge color={pr?.color ?? 'slate'}>{pr?.label ?? item.priorityKey}</Badge>
-                      {(item.startDate || item.dueDate) && (
-                        <span className="inline-flex items-center gap-1">
-                          <Calendar className="h-3.5 w-3.5" strokeWidth={1.6} />
-                          {item.startDate && item.dueDate
-                            ? `${formatDateOnlyVi(item.startDate)} → ${formatDateOnlyVi(item.dueDate)}`
-                            : formatDateOnlyVi(item.dueDate || item.startDate)}
-                        </span>
-                      )}
-                      <span className="inline-flex items-center gap-1" title="Bình luận đang mở">
-                        <MessageSquare className="h-3.5 w-3.5" strokeWidth={1.6} />
-                        {item.openCommentCount}
-                      </span>
-                      {item.assignee && (
-                        <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-accent-soft text-[10px] font-semibold text-accent">
-                          {getInitials(item.assignee.displayName)}
-                        </span>
-                      )}
-                    </div>
-                  </button>
-                );
-              })
-            )}
-          </div>
+          <DatabaseListView
+            items={items}
+            properties={properties}
+            statusOptions={statusOptions}
+            priorityOptions={priorityOptions}
+            members={members}
+            visiblePropertyKeys={resolvedVisibleKeys}
+            activeGroupBy={activeGroupBy}
+            collapsedGroups={localConfigJson.collapsedGroups ?? []}
+            hideEmptyGroups={Boolean(localConfigJson.hideEmptyGroups)}
+            onToggleGroupCollapse={handleToggleGroupCollapse}
+            onShowEmptyGroups={() =>
+              setLocalConfigJson((prev) => ({ ...prev, hideEmptyGroups: false }))
+            }
+            onSelectItem={openSidePeek}
+          />
+        )}
+
+        {activeView === 'calendar' && (
+          <CalendarView
+            items={items}
+            properties={properties}
+            statusOptions={statusOptions}
+            priorityOptions={priorityOptions}
+            members={members}
+            visiblePropertyKeys={resolvedVisibleKeys}
+            canWrite={canWrite}
+            calendarMode={localConfigJson.calendarMode ?? 'month'}
+            onChangeCalendarMode={(nextMode) =>
+              setLocalConfigJson((prev) => ({ ...prev, calendarMode: nextMode }))
+            }
+            onSelectItem={openSidePeek}
+            onRescheduleItem={
+              canWrite
+                ? (item, patch) =>
+                    inlinePatchMutation.mutateAsync({
+                      itemId: item.id,
+                      rowVersion: item.rowVersion,
+                      ...(patch.startDate !== undefined ? { startDate: patch.startDate } : {}),
+                      ...(patch.dueDate !== undefined ? { dueDate: patch.dueDate } : {})
+                    })
+                : undefined
+            }
+            onQuickCreateOnDate={
+              canWrite
+                ? async (title, dateIso) => {
+                    const defaults = resolveCreateDefaults();
+                    await createItemMutation.mutateAsync({
+                      title,
+                      statusKey: defaults.statusKey,
+                      priorityKey: defaults.priorityKey,
+                      assigneeId: defaults.assigneeId,
+                      startDate: dateIso,
+                      dueDate: dateIso
+                    });
+                  }
+                : undefined
+            }
+          />
+        )}
+
+        {activeView === 'gallery' && (
+          <GalleryView
+            items={items}
+            properties={properties}
+            statusOptions={statusOptions}
+            priorityOptions={priorityOptions}
+            members={members}
+            visiblePropertyKeys={resolvedVisibleKeys}
+            canWrite={canWrite}
+            galleryCover={localConfigJson.galleryCover ?? 'cover'}
+            onChangeGalleryCover={(nextCover) =>
+              setLocalConfigJson((prev) => ({ ...prev, galleryCover: nextCover }))
+            }
+            onSelectItem={openSidePeek}
+            onQuickCreate={
+              canWrite
+                ? async (title) => {
+                    const defaults = resolveCreateDefaults();
+                    await createItemMutation.mutateAsync({
+                      title,
+                      statusKey: defaults.statusKey,
+                      priorityKey: defaults.priorityKey,
+                      assigneeId: defaults.assigneeId
+                    });
+                  }
+                : undefined
+            }
+          />
         )}
 
         {/* Pagination Bar */}
@@ -2003,171 +2363,282 @@ export function DatabasePage() {
         )}
       </div>
 
-      {/* Create Task Modal */}
-      {showCreateModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Tạo Task mới"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#2f2d28]/35 p-4"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setShowCreateModal(false);
-          }}
+      {/* F12 Split "Tạo mới ▾" Task Template Menu */}
+      {canWrite && createMenuAnchor && (
+        <AnchoredPopover
+          anchorEl={createMenuAnchor}
+          onClose={() => setCreateMenuAnchor(null)}
+          width={272}
+          align="right"
         >
-          <form
-            ref={createModalRef}
-            onSubmit={handleModalCreate}
-            className="max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-xl border border-line bg-bg p-6 shadow-xl space-y-4"
-          >
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-bold text-ink">Tạo Task mới</h2>
-              <button
-                type="button"
-                onClick={() => setShowCreateModal(false)}
-                aria-label="Đóng"
-                className="inline-flex h-9 w-9 sm:h-8 sm:w-8 items-center justify-center rounded-md hover:bg-surface-hover"
-              >
-                <X className="h-4 w-4 text-muted" />
-              </button>
-            </div>
+          <div role="menu" aria-label="Tạo mới từ mẫu" className="space-y-1 text-xs">
+            {taskTemplatesQuery.isLoading ? (
+              <div className="flex items-center gap-2 px-2.5 py-2 text-muted">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+                <span>Đang tải mẫu công việc...</span>
+              </div>
+            ) : taskTemplatesList.length === 0 ? (
+              <p className="px-2.5 py-2 text-muted">Chưa có mẫu công việc nào.</p>
+            ) : (
+              <div className="max-h-64 space-y-1 overflow-y-auto">
+                {customTaskTemplates.length > 0 && (
+                  <div className="space-y-0.5">
+                    <p className="px-2.5 pt-1 text-[11px] font-medium text-muted">
+                      Mẫu của Workspace
+                    </p>
+                    {customTaskTemplates.map((tpl) => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        role="menuitem"
+                        disabled={applyTaskTemplateMutation.isPending}
+                        onClick={() => applyTaskTemplateMutation.mutate(tpl)}
+                        className="flex min-h-[36px] sm:min-h-[30px] w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-ink transition-colors hover:bg-surface-hover disabled:opacity-50"
+                      >
+                        <LayoutTemplate className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={1.6} />
+                        <span className="truncate font-medium">{tpl.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
 
-            {createModalError && (
-              <div role="alert" className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger">
-                {createModalError}
+                {systemTaskTemplates.length > 0 && (
+                  <div className="space-y-0.5">
+                    <p className="px-2.5 pt-1 text-[11px] font-medium text-muted">
+                      Mẫu chuẩn hệ thống
+                    </p>
+                    {systemTaskTemplates.map((tpl) => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        role="menuitem"
+                        disabled={applyTaskTemplateMutation.isPending}
+                        onClick={() => applyTaskTemplateMutation.mutate(tpl)}
+                        className="flex min-h-[36px] sm:min-h-[30px] w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-ink transition-colors hover:bg-surface-hover disabled:opacity-50"
+                      >
+                        <LayoutTemplate className="h-3.5 w-3.5 shrink-0 text-muted" strokeWidth={1.6} />
+                        <span className="truncate font-medium">{tpl.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
-            <div>
-              <label htmlFor="create-task-title" className="mb-1 block text-xs font-semibold text-ink">
-                Tiêu đề Task
-              </label>
-              <input
-                id="create-task-title"
-                autoFocus
-                required
-                type="text"
-                value={newTaskTitle}
-                onChange={(e) => setNewTaskTitle(e.target.value)}
-                placeholder="Ví dụ: Hoàn thiện API đồng bộ WebSocket..."
-                className="w-full rounded-lg border border-border-ui/60 px-3 py-2 text-sm text-ink focus:border-accent focus:outline-none"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div>
-                <label htmlFor="create-task-status" className="mb-1 block text-xs font-semibold text-ink">
-                  Trạng thái
-                </label>
-                <select
-                  id="create-task-status"
-                  value={newTaskStatus}
-                  onChange={(e) => setNewTaskStatus(e.target.value)}
-                  className="w-full rounded-lg border border-line bg-bg px-2.5 py-2 text-xs text-ink"
-                >
-                  {statusOptions.map((s) => (
-                    <option key={s.key} value={s.key}>
-                      {s.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label htmlFor="create-task-priority" className="mb-1 block text-xs font-semibold text-ink">
-                  Độ ưu tiên
-                </label>
-                <select
-                  id="create-task-priority"
-                  value={newTaskPriority}
-                  onChange={(e) => setNewTaskPriority(e.target.value)}
-                  className="w-full rounded-lg border border-line bg-bg px-2.5 py-2 text-xs text-ink"
-                >
-                  {priorityOptions.map((p) => (
-                    <option key={p.key} value={p.key}>
-                      {p.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label htmlFor="create-task-assignee" className="mb-1 block text-xs font-semibold text-ink">
-                  Người phụ trách
-                </label>
-                <select
-                  id="create-task-assignee"
-                  value={newTaskAssignee}
-                  onChange={(e) => setNewTaskAssignee(e.target.value)}
-                  className="w-full rounded-lg border border-line bg-bg px-2.5 py-2 text-xs text-ink"
-                >
-                  <option value="">Chưa gán</option>
-                  {members.map((m) => (
-                    <option key={m.userId} value={m.userId}>
-                      {m.displayName}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <label htmlFor="create-task-start-date" className="mb-1 block text-xs font-semibold text-ink">
-                  Ngày bắt đầu (tùy chọn)
-                </label>
-                <input
-                  id="create-task-start-date"
-                  type="date"
-                  value={newTaskStartDate}
-                  onChange={(e) => setNewTaskStartDate(e.target.value)}
-                  className="w-full rounded-lg border border-line bg-bg px-2.5 py-2 text-xs text-ink focus:border-accent focus:outline-none"
-                />
-              </div>
-              <div>
-                <label htmlFor="create-task-due-date" className="mb-1 block text-xs font-semibold text-ink">
-                  Hạn hoàn thành (tùy chọn)
-                </label>
-                <input
-                  id="create-task-due-date"
-                  type="date"
-                  value={newTaskDueDate}
-                  onChange={(e) => setNewTaskDueDate(e.target.value)}
-                  className="w-full rounded-lg border border-line bg-bg px-2.5 py-2 text-xs text-ink focus:border-accent focus:outline-none"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label htmlFor="create-task-markdown" className="mb-1 block text-xs font-semibold text-ink">
-                Đặc tả nhanh (hỗ trợ Markdown)
-              </label>
-              <textarea
-                id="create-task-markdown"
-                rows={4}
-                value={newTaskMarkdown}
-                onChange={(e) => setNewTaskMarkdown(e.target.value)}
-                placeholder={'## Mục tiêu\n- [ ] Checklist 1\n- [ ] Checklist 2'}
-                className="w-full rounded-lg border border-line bg-bg px-3 py-2 font-mono text-xs text-ink focus:border-accent focus:outline-none"
-              />
-            </div>
-
-            <div className="flex justify-end gap-2">
+            <div className="border-t border-line pt-1">
               <button
                 type="button"
-                onClick={() => setShowCreateModal(false)}
-                className="rounded-lg border border-line px-3.5 py-2 text-sm font-medium text-muted hover:bg-surface-hover"
+                role="menuitem"
+                onClick={() => {
+                  setCreateMenuAnchor(null);
+                  setShowTemplateGallery(true);
+                }}
+                className="flex min-h-[36px] sm:min-h-[30px] w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium text-accent transition-colors hover:bg-surface-hover"
               >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={createItemMutation.isPending || !newTaskTitle.trim()}
-                className="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-white hover:bg-accent-hover disabled:opacity-50"
-              >
-                Tạo Task
+                <LayoutTemplate className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+                <span>Mở kho mẫu</span>
               </button>
             </div>
-          </form>
-        </div>
+          </div>
+        </AnchoredPopover>
       )}
+
+      {/* F10 Active Table Cell Portal Popover */}
+      {activeView === 'table' && activeTableCell && (() => {
+        const targetItem = items.find((i) => i.id === activeTableCell.itemId);
+        if (!targetItem || !canWrite || targetItem.isLocked) return null;
+        const closeTablePopover = () => setActiveTableCell(null);
+
+        if (activeTableCell.colKey === 'status') {
+          return (
+            <SelectOptionPopover
+              anchorEl={activeTableCell.anchorEl}
+              options={statusOptions}
+              value={targetItem.statusKey}
+              allowClear={false}
+              ariaLabel={`Chọn trạng thái cho ${targetItem.title}`}
+              onSelect={(key) => {
+                if (!key) return;
+                inlinePatchMutation.mutate({
+                  itemId: targetItem.id,
+                  rowVersion: targetItem.rowVersion,
+                  statusKey: key
+                });
+              }}
+              onClose={closeTablePopover}
+            />
+          );
+        }
+
+        if (activeTableCell.colKey === 'priority') {
+          return (
+            <SelectOptionPopover
+              anchorEl={activeTableCell.anchorEl}
+              options={priorityOptions}
+              value={targetItem.priorityKey}
+              allowClear={false}
+              ariaLabel={`Chọn độ ưu tiên cho ${targetItem.title}`}
+              onSelect={(key) => {
+                if (!key) return;
+                inlinePatchMutation.mutate({
+                  itemId: targetItem.id,
+                  rowVersion: targetItem.rowVersion,
+                  priorityKey: key
+                });
+              }}
+              onClose={closeTablePopover}
+            />
+          );
+        }
+
+        if (activeTableCell.colKey === 'assignee') {
+          return (
+            <PersonPopover
+              anchorEl={activeTableCell.anchorEl}
+              members={members}
+              value={targetItem.assigneeId ?? null}
+              ariaLabel={`Chọn người phụ trách cho ${targetItem.title}`}
+              onSelect={(userId) =>
+                inlinePatchMutation.mutate({
+                  itemId: targetItem.id,
+                  rowVersion: targetItem.rowVersion,
+                  assigneeId: userId
+                })
+              }
+              onClose={closeTablePopover}
+            />
+          );
+        }
+
+        if (activeTableCell.colKey === 'startDate') {
+          return (
+            <DatePopover
+              anchorEl={activeTableCell.anchorEl}
+              value={targetItem.startDate ?? null}
+              ariaLabel={`Chọn ngày bắt đầu cho ${targetItem.title}`}
+              onChange={(nextStart) => {
+                if (nextStart && targetItem.dueDate && Date.parse(nextStart) > Date.parse(targetItem.dueDate)) {
+                  setBoardError('Ngày bắt đầu không thể sau hạn hoàn thành.');
+                  return false;
+                }
+                setBoardError(null);
+                inlinePatchMutation.mutate({
+                  itemId: targetItem.id,
+                  rowVersion: targetItem.rowVersion,
+                  startDate: nextStart
+                });
+                return true;
+              }}
+              onClose={closeTablePopover}
+            />
+          );
+        }
+
+        if (activeTableCell.colKey === 'dueDate') {
+          return (
+            <DatePopover
+              anchorEl={activeTableCell.anchorEl}
+              value={targetItem.dueDate ?? null}
+              ariaLabel={`Chọn hạn hoàn thành cho ${targetItem.title}`}
+              onChange={(nextDue) => {
+                if (nextDue && targetItem.startDate && Date.parse(targetItem.startDate) > Date.parse(nextDue)) {
+                  setBoardError('Hạn hoàn thành phải từ ngày bắt đầu trở đi.');
+                  return false;
+                }
+                setBoardError(null);
+                inlinePatchMutation.mutate({
+                  itemId: targetItem.id,
+                  rowVersion: targetItem.rowVersion,
+                  dueDate: nextDue
+                });
+                return true;
+              }}
+              onClose={closeTablePopover}
+            />
+          );
+        }
+
+        if (activeTableCell.colKey.startsWith('custom:')) {
+          const propKey = activeTableCell.colKey.slice('custom:'.length);
+          const prop = customProps.find((p) => p.key === propKey);
+          if (!prop) return null;
+          const customMap = extractCustomValuesMap(targetItem.customValues, properties);
+          const val = customMap[prop.key];
+
+          if (prop.type === 'select' || prop.type === 'status') {
+            return (
+              <SelectOptionPopover
+                anchorEl={activeTableCell.anchorEl}
+                options={prop.configJson.options ?? []}
+                value={typeof val === 'string' ? val : null}
+                allowClear={true}
+                ariaLabel={`Chọn ${prop.name} cho ${targetItem.title}`}
+                onSelect={(key) => void commitTableCustomValue(targetItem, prop, key).catch(() => undefined)}
+                onClose={closeTablePopover}
+              />
+            );
+          }
+
+          if (prop.type === 'multi_select') {
+            const selected = Array.isArray(val) ? (val as string[]) : [];
+            const isRowBusyOrLocked = pendingItemIds.has(targetItem.id) || targetItem.isLocked;
+            return (
+              <MultiSelectPopover
+                anchorEl={activeTableCell.anchorEl}
+                options={prop.configJson.options ?? []}
+                values={selected}
+                ariaLabel={`Chọn ${prop.name} cho ${targetItem.title}`}
+                disabled={isRowBusyOrLocked}
+                onToggle={(key) => {
+                  if (
+                    pendingItemIds.has(targetItem.id) ||
+                    pendingItemIdsRef.current.has(targetItem.id) ||
+                    targetItem.isLocked
+                  ) {
+                    return;
+                  }
+                  pendingItemIdsRef.current.add(targetItem.id);
+                  const next = selected.includes(key)
+                    ? selected.filter((k) => k !== key)
+                    : [...selected, key];
+                  void commitTableCustomValue(targetItem, prop, next).catch(() => undefined);
+                }}
+                onClose={closeTablePopover}
+              />
+            );
+          }
+
+          if (prop.type === 'person') {
+            return (
+              <PersonPopover
+                anchorEl={activeTableCell.anchorEl}
+                members={members}
+                value={typeof val === 'string' ? val : null}
+                ariaLabel={`Chọn ${prop.name} cho ${targetItem.title}`}
+                onSelect={(userId) => void commitTableCustomValue(targetItem, prop, userId).catch(() => undefined)}
+                onClose={closeTablePopover}
+              />
+            );
+          }
+
+          if (prop.type === 'date') {
+            return (
+              <DatePopover
+                anchorEl={activeTableCell.anchorEl}
+                value={typeof val === 'string' ? val : null}
+                ariaLabel={`Chọn ${prop.name} cho ${targetItem.title}`}
+                onChange={(nextIso) => {
+                  void commitTableCustomValue(targetItem, prop, nextIso).catch(() => undefined);
+                  return true;
+                }}
+                onClose={closeTablePopover}
+              />
+            );
+          }
+        }
+
+        return null;
+      })()}
 
       {/* Create View Modal */}
       {showCreateViewModal && (
@@ -2175,7 +2646,7 @@ export function DatabasePage() {
           role="dialog"
           aria-modal="true"
           aria-label="Tạo chế độ xem mới"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#2f2d28]/35 p-4"
+          className="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto bg-[var(--color-backdrop)] p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setShowCreateViewModal(false);
           }}
@@ -2237,6 +2708,8 @@ export function DatabasePage() {
                 <option value="table">Bảng chi tiết</option>
                 <option value="list">Danh sách</option>
                 <option value="timeline">Timeline (Gantt)</option>
+                <option value="calendar">Lịch (Calendar)</option>
+                <option value="gallery">Thư viện (Gallery)</option>
               </select>
             </div>
 
@@ -2266,7 +2739,7 @@ export function DatabasePage() {
           role="dialog"
           aria-modal="true"
           aria-label="Quản lý thuộc tính"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#2f2d28]/35 p-4"
+          className="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto bg-[var(--color-backdrop)] p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) {
               setShowPropsModal(false);
@@ -2522,6 +2995,7 @@ export function DatabasePage() {
                     Tên thuộc tính
                   </label>
                   <input
+                    ref={newPropNameInputRef}
                     id="new-prop-name"
                     required
                     type="text"
@@ -2604,7 +3078,7 @@ export function DatabasePage() {
           role="dialog"
           aria-modal="true"
           aria-label="Cài đặt bảng công việc"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#2f2d28]/35 p-4"
+          className="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto bg-[var(--color-backdrop)] p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) {
               setShowSettingsModal(false);
@@ -2759,7 +3233,7 @@ export function DatabasePage() {
           role="dialog"
           aria-modal="true"
           aria-label="Xác nhận xóa chế độ xem"
-          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#2f2d28]/35 p-4"
+          className="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto bg-[var(--color-backdrop)] p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setConfirmDeleteView(null);
           }}
@@ -2799,7 +3273,7 @@ export function DatabasePage() {
           role="dialog"
           aria-modal="true"
           aria-label="Xác nhận xóa thuộc tính"
-          className="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto bg-slate-900/50 p-4"
+          className="fixed inset-0 z-[65] flex items-center justify-center overflow-y-auto bg-[var(--color-backdrop)] p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setConfirmDeleteProp(null);
           }}
@@ -2833,6 +3307,48 @@ export function DatabasePage() {
         </div>
       )}
 
+      {/* Confirm Bulk Delete Modal */}
+      {confirmBulkDeleteIds && confirmBulkDeleteIds.length > 0 && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Xác nhận xóa hàng loạt"
+          className="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto bg-[var(--color-backdrop)] p-4"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setConfirmBulkDeleteIds(null);
+          }}
+        >
+          <div
+            ref={confirmBulkDeleteRef}
+            className="w-full max-w-md rounded-xl border border-line bg-bg p-5 shadow-xl space-y-4"
+          >
+            <h2 className="text-base font-semibold text-ink">
+              Chuyển {confirmBulkDeleteIds.length} mục vào thùng rác?
+            </h2>
+            <p className="text-sm text-muted">
+              Các công việc không bị khóa sẽ được chuyển vào thùng rác. Bạn vẫn có thể khôi phục chúng trong mục Thùng rác.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmBulkDeleteIds(null)}
+                className="min-h-[36px] sm:min-h-0 rounded-lg border border-line px-3.5 py-2 text-xs font-medium text-muted hover:bg-surface-hover"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={bulkDeleteMutation.isPending}
+                onClick={() => bulkDeleteMutation.mutate(confirmBulkDeleteIds)}
+                className="min-h-[36px] sm:min-h-0 rounded-lg bg-danger px-4 py-2 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
+              >
+                {bulkDeleteMutation.isPending ? 'Đang xóa...' : 'Xác nhận xóa'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 1-to-1 Side-Peek Drawer */}
       {databaseId && selectedItemId && (
         <SidePeekDrawer
@@ -2845,6 +3361,18 @@ export function DatabasePage() {
           properties={properties}
           canWrite={canWrite}
           onClose={closeSidePeek}
+          orderedItemIds={orderedVisibleItemIds}
+          onSelectItem={openSidePeek}
+          onAddProperty={canWrite ? () => openPropertiesModal(true) : undefined}
+          externalModalOpen={
+            showPropsModal ||
+            showCreateViewModal ||
+            showSettingsModal ||
+            Boolean(confirmDeleteView) ||
+            Boolean(confirmDeleteProp) ||
+            Boolean(confirmBulkDeleteIds) ||
+            showTemplateGallery
+          }
         />
       )}
 
@@ -2856,6 +3384,7 @@ export function DatabasePage() {
         defaultDatabaseId={databaseId ?? null}
         onClose={() => setShowTemplateGallery(false)}
       />
+      </div>
     </div>
   );
 }

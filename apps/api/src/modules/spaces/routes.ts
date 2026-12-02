@@ -20,6 +20,7 @@ import { resolvePrivateSpaceAudience, type BroadcastScope } from '../../lib/real
 import { getAuth, requireAuth, requireRole } from '../../middleware/auth.js';
 import { extractClientId } from '../../middleware/errorHandler.js';
 import type { AppDeps, AppEnv } from '../../types.js';
+import { lockNotificationsForCascadeDelete } from '../collaboration/service.js';
 
 type DbLike = Pick<AppDeps['db'], 'select'>;
 
@@ -562,7 +563,7 @@ export function createSpacesRouter(deps: AppDeps): Hono<AppEnv> {
       }
 
       // Lock child rows in strict global DAG order before ON DELETE CASCADE:
-      // spaces -> task_databases -> database_properties -> database_views -> database_items -> pages -> comments
+      // spaces -> task_databases -> database_properties -> database_views -> database_items -> pages -> comments -> notifications
       const spaceDatabases = await tx
         .select({ id: taskDatabases.id, deletedAt: taskDatabases.deletedAt })
         .from(taskDatabases)
@@ -572,6 +573,7 @@ export function createSpacesRouter(deps: AppDeps): Hono<AppEnv> {
 
       const spaceDatabaseIds = spaceDatabases.map((d) => d.id);
       let activeItems: Array<{ itemId: string; databaseId: string }> = [];
+      let allSpaceItemIds: string[] = [];
 
       if (spaceDatabaseIds.length > 0) {
         await tx
@@ -599,6 +601,7 @@ export function createSpacesRouter(deps: AppDeps): Hono<AppEnv> {
           .orderBy(asc(databaseItems.id))
           .for('update');
 
+        allSpaceItemIds = lockedItems.map((item) => item.id);
         const activeDbIds = new Set(spaceDatabases.filter((d) => d.deletedAt === null).map((d) => d.id));
         activeItems = lockedItems
           .filter((item) => item.deletedAt === null && activeDbIds.has(item.databaseId))
@@ -612,13 +615,16 @@ export function createSpacesRouter(deps: AppDeps): Hono<AppEnv> {
         .orderBy(asc(pages.id))
         .for('update');
 
-      if (spacePages.length > 0) {
-        await tx
+      const spacePageIds = spacePages.map((p) => p.id);
+      let spaceCommentIds: string[] = [];
+      if (spacePageIds.length > 0) {
+        const lockedComments = await tx
           .select({ id: comments.id })
           .from(comments)
-          .where(inArray(comments.pageId, spacePages.map((p) => p.id)))
+          .where(inArray(comments.pageId, spacePageIds))
           .orderBy(asc(comments.id))
           .for('update');
+        spaceCommentIds = lockedComments.map((c) => c.id);
       }
 
       if (spacePages.some((p) => p.isLocked)) {
@@ -629,6 +635,15 @@ export function createSpacesRouter(deps: AppDeps): Hono<AppEnv> {
           errorCode: 'PAGE_LOCKED'
         });
       }
+
+      // Level 14: Pre-lock cascading notifications ORDER BY id ASC FOR UPDATE before ON DELETE CASCADE
+      await lockNotificationsForCascadeDelete(tx, {
+        workspaceId: auth.workspaceId,
+        pageIds: spacePageIds,
+        databaseIds: spaceDatabaseIds,
+        itemIds: allSpaceItemIds,
+        commentIds: spaceCommentIds
+      });
 
       const allowedUserIds = existingSpace.isPrivate
         ? await resolvePrivateSpaceAudience(tx, auth.workspaceId, spaceId)

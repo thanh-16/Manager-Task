@@ -187,6 +187,7 @@ class Selectors:
     SLASH_LISTBOX = '[role="listbox"][aria-label="Slash Command Menu"]'
     SLASH_OPTION = '[role="option"]'
     PAGE_TITLE_INPUT = "Tiêu đề trang"
+    PAGE_ACTIONS_MENU = "Tùy chọn trang"
     PAGE_LOCK_BTN = "Khóa trang"
     PAGE_UNLOCK_BTN = "Mở khóa"
     PAGE_SAVE_DONE = "Đã lưu"
@@ -201,6 +202,8 @@ class Selectors:
     SIDE_PEEK_DIALOG = "Chi tiết công việc"
     SIDE_PEEK_CLOSE = "Đóng bảng chi tiết"
     SIDE_PEEK_OPEN_FULL = "Mở toàn trang"
+    CREATE_TASK_SPLIT_BTN = "Tạo mới"
+    CREATE_TASK_SPLIT_MENU = "Tạo mới từ mẫu"
     CREATE_TASK_MODAL_TITLE_PH = "Ví dụ: Hoàn thiện API đồng bộ WebSocket..."
     CREATE_TASK_MODAL_MD_PH = "## Mục tiêu\n- [ ] Checklist 1\n- [ ] Checklist 2"
 

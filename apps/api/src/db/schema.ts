@@ -1,4 +1,4 @@
-import { isNull, sql } from 'drizzle-orm';
+import { isNotNull, isNull, sql } from 'drizzle-orm';
 import {
   type AnyPgColumn,
   boolean,
@@ -10,6 +10,7 @@ import {
   jsonb,
   pgTable,
   primaryKey,
+  smallint,
   text,
   timestamp,
   uniqueIndex,
@@ -126,6 +127,11 @@ export const pages = pgTable(
     parentPageId: uuid('parent_page_id').references((): AnyPgColumn => pages.id, { onDelete: 'set null' }),
     title: varchar('title', { length: 200 }).notNull().default('Untitled'),
     icon: varchar('icon', { length: 32 }),
+    coverImage: varchar('cover_image', { length: 500 }),
+    coverPosition: smallint('cover_position').notNull().default(50),
+    fullWidth: boolean('full_width').notNull().default(false),
+    smallText: boolean('small_text').notNull().default(false),
+    fontFamily: varchar('font_family', { length: 16 }).notNull().default('sans'),
     position: varchar('position', { length: 128 }).notNull(),
     contentJson: jsonb('content_json').notNull().default({ type: 'doc', content: [{ type: 'paragraph' }] }),
     ydoc: bytea('ydoc'),
@@ -152,7 +158,9 @@ export const pages = pgTable(
     index('ix_pages_plain_text_unaccent_trgm')
       .using('gin', sql`public.immutable_unaccent(${table.plainText}) gin_trgm_ops`)
       .where(isNull(table.deletedAt)),
-    check('chk_pages_row_version_positive', sql`${table.rowVersion} >= 1`)
+    check('chk_pages_row_version_positive', sql`${table.rowVersion} >= 1`),
+    check('chk_pages_cover_position_range', sql`${table.coverPosition} >= 0 AND ${table.coverPosition} <= 100`),
+    check('chk_pages_font_family', sql`${table.fontFamily} IN ('sans', 'serif', 'mono')`)
   ]
 );
 
@@ -226,6 +234,7 @@ export const databaseViews = pgTable(
     filtersJson: jsonb('filters_json').notNull().default([]),
     sortsJson: jsonb('sorts_json').notNull().default([]),
     visiblePropertyKeys: jsonb('visible_property_keys').notNull().default([]),
+    configJson: jsonb('config_json').notNull().default({}),
     position: varchar('position', { length: 128 }).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
@@ -233,7 +242,7 @@ export const databaseViews = pgTable(
   (table) => [
     index('ix_database_views_db_pos').on(table.databaseId, sql`${table.position} COLLATE "C"`),
     index('ix_database_views_group_prop').on(table.groupByPropertyId),
-    check('chk_database_views_type', sql`${table.type} IN ('table', 'board', 'list', 'timeline')`)
+    check('chk_database_views_type', sql`${table.type} IN ('table', 'board', 'list', 'timeline', 'calendar', 'gallery')`)
   ]
 );
 
@@ -317,13 +326,23 @@ export const comments = pgTable(
       .references(() => users.id, { onDelete: 'restrict' }),
     body: text('body').notNull(),
     isResolved: boolean('is_resolved').notNull().default(false),
+    anchorId: varchar('anchor_id', { length: 64 }),
+    anchorText: text('anchor_text'),
+    anchorFrom: integer('anchor_from'),
+    anchorTo: integer('anchor_to'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
   },
   (table) => [
     index('ix_comments_page_created').on(table.pageId, table.createdAt),
     index('ix_comments_parent_id').on(table.parentCommentId),
-    index('ix_comments_author_id').on(table.authorId)
+    index('ix_comments_author_id').on(table.authorId),
+    index('ix_comments_page_anchor').on(table.pageId, table.anchorId).where(isNotNull(table.anchorId)),
+    check('chk_comments_anchor_from_nonneg', sql`${table.anchorFrom} IS NULL OR ${table.anchorFrom} >= 0`),
+    check(
+      'chk_comments_anchor_to_gte_from',
+      sql`(${table.anchorFrom} IS NULL AND ${table.anchorTo} IS NULL) OR (${table.anchorFrom} IS NOT NULL AND ${table.anchorTo} IS NOT NULL AND ${table.anchorTo} >= ${table.anchorFrom})`
+    )
   ]
 );
 
@@ -408,3 +427,154 @@ export const templates = pgTable(
     )
   ]
 );
+
+// 15. User Favorites (3NF Starred Pages & Databases per User/Workspace)
+export const userFavorites = pgTable(
+  'user_favorites',
+  {
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    workspaceId: uuid('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    targetType: varchar('target_type', { length: 16 }).notNull(),
+    targetId: uuid('target_id').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.workspaceId, table.targetType, table.targetId] }),
+    index('ix_user_favorites_ws_user').on(table.workspaceId, table.userId, sql`${table.createdAt} DESC`),
+    check('chk_user_favorites_target_type', sql`${table.targetType} IN ('page', 'database')`)
+  ]
+);
+
+// 16. Uploads (Workspace-scoped binary image uploads, max 5 MiB)
+export const uploads = pgTable(
+  'uploads',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    workspaceId: uuid('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    uploadedById: uuid('uploaded_by_id').references(() => users.id, { onDelete: 'set null' }),
+    filename: varchar('filename', { length: 255 }).notNull(),
+    mimeType: varchar('mime_type', { length: 64 }).notNull(),
+    sizeBytes: integer('size_bytes').notNull(),
+    data: bytea('data').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    index('ix_uploads_workspace_id').on(table.workspaceId, sql`${table.createdAt} DESC`),
+    index('ix_uploads_uploaded_by_id').on(table.uploadedById),
+    check('chk_uploads_mime_type', sql`${table.mimeType} IN ('image/png', 'image/jpeg', 'image/gif', 'image/webp')`),
+    check('chk_uploads_size_bytes', sql`${table.sizeBytes} > 0 AND ${table.sizeBytes} <= 5242880`)
+  ]
+);
+
+// 17. Notifications (Inbox)
+export const notifications = pgTable(
+  'notifications',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    workspaceId: uuid('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    recipientUserId: uuid('recipient_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    actorUserId: uuid('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+    type: varchar('type', { length: 32 }).notNull(),
+    title: varchar('title', { length: 300 }).notNull(),
+    body: text('body').notNull().default(''),
+    pageId: uuid('page_id').references(() => pages.id, { onDelete: 'cascade' }),
+    databaseId: uuid('database_id').references(() => taskDatabases.id, { onDelete: 'cascade' }),
+    itemId: uuid('item_id').references(() => databaseItems.id, { onDelete: 'cascade' }),
+    commentId: uuid('comment_id').references(() => comments.id, { onDelete: 'cascade' }),
+    dedupeKey: varchar('dedupe_key', { length: 200 }),
+    isRead: boolean('is_read').notNull().default(false),
+    readAt: timestamp('read_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    uniqueIndex('uix_notifications_dedupe')
+      .on(table.recipientUserId, table.dedupeKey)
+      .where(isNotNull(table.dedupeKey)),
+    index('ix_notifications_recipient_unread').on(
+      table.workspaceId,
+      table.recipientUserId,
+      table.isRead,
+      sql`${table.createdAt} DESC`
+    ),
+    index('ix_notifications_recipient_user_id').on(table.recipientUserId),
+    index('ix_notifications_actor_user_id').on(table.actorUserId),
+    index('ix_notifications_page_id').on(table.pageId),
+    index('ix_notifications_database_id').on(table.databaseId),
+    index('ix_notifications_item_id').on(table.itemId),
+    index('ix_notifications_comment_id').on(table.commentId),
+    check('chk_notifications_type', sql`${table.type} IN ('mention', 'task_assigned', 'comment_reply', 'due_soon')`)
+  ]
+);
+
+// 18. Activity Logs (Page, Database Item, Comment timeline)
+export const activityLogs = pgTable(
+  'activity_logs',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    workspaceId: uuid('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    actorUserId: uuid('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+    entityType: varchar('entity_type', { length: 24 }).notNull(),
+    pageId: uuid('page_id').references(() => pages.id, { onDelete: 'cascade' }),
+    databaseId: uuid('database_id').references(() => taskDatabases.id, { onDelete: 'cascade' }),
+    itemId: uuid('item_id').references(() => databaseItems.id, { onDelete: 'cascade' }),
+    action: varchar('action', { length: 48 }).notNull(),
+    summary: text('summary').notNull(),
+    detailsJson: jsonb('details_json').notNull().default({}).$type<Record<string, unknown>>(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    index('ix_activity_logs_page_created')
+      .on(table.pageId, sql`${table.createdAt} DESC`)
+      .where(isNotNull(table.pageId)),
+    index('ix_activity_logs_item_created')
+      .on(table.itemId, sql`${table.createdAt} DESC`)
+      .where(isNotNull(table.itemId)),
+    index('ix_activity_logs_workspace_created').on(table.workspaceId, sql`${table.createdAt} DESC`),
+    index('ix_activity_logs_actor_user_id').on(table.actorUserId),
+    index('ix_activity_logs_database_id').on(table.databaseId),
+    check('chk_activity_logs_entity_type', sql`${table.entityType} IN ('page', 'database_item', 'comment')`)
+  ]
+);
+
+// 19. Page Versions (Snapshot History & Restore)
+export const pageVersions = pgTable(
+  'page_versions',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    workspaceId: uuid('workspace_id')
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    pageId: uuid('page_id')
+      .notNull()
+      .references(() => pages.id, { onDelete: 'cascade' }),
+    versionNumber: integer('version_number').notNull(),
+    title: varchar('title', { length: 200 }).notNull(),
+    contentJson: jsonb('content_json').notNull(),
+    contentMarkdown: text('content_markdown').notNull().default(''),
+    snapshotReason: varchar('snapshot_reason', { length: 24 }).notNull().default('auto'),
+    createdById: uuid('created_by_id').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    uniqueIndex('uix_page_versions_page_num').on(table.pageId, table.versionNumber),
+    index('ix_page_versions_page_created').on(table.pageId, sql`${table.createdAt} DESC`),
+    index('ix_page_versions_workspace_id').on(table.workspaceId),
+    index('ix_page_versions_created_by_id').on(table.createdById),
+    check('chk_page_versions_num_positive', sql`${table.versionNumber} > 0`),
+    check('chk_page_versions_reason', sql`${table.snapshotReason} IN ('manual', 'auto', 'pre_restore')`)
+  ]
+);
+
+

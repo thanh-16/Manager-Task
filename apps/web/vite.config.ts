@@ -8,12 +8,40 @@ const webPort = Number(process.env.WEB_PORT || 5173);
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  resolve: {
+    dedupe: [
+      'yjs',
+      'y-protocols',
+      'lib0',
+      '@tiptap/core',
+      '@tiptap/pm',
+      '@tiptap/y-tiptap',
+      'prosemirror-state',
+      'prosemirror-view',
+      'prosemirror-model',
+      'prosemirror-transform'
+    ]
+  },
+  optimizeDeps: {
+    include: ['yjs', 'y-protocols/awareness', 'lib0/encoding', 'lib0/decoding']
+  },
   build: {
     rollupOptions: {
       output: {
         manualChunks(id) {
           if (!id.includes('node_modules')) return undefined;
-          if (id.includes('@tiptap') || id.includes('prosemirror')) return 'vendor-tiptap';
+          if (id.includes('lowlight') || id.includes('highlight.js')) return 'vendor-highlight';
+          if (
+            id.includes('@tiptap') ||
+            id.includes('prosemirror') ||
+            id.includes('/yjs/') ||
+            id.includes('\\yjs\\') ||
+            id.includes('y-protocols') ||
+            id.includes('/lib0/') ||
+            id.includes('\\lib0\\')
+          ) {
+            return 'vendor-tiptap';
+          }
           if (id.includes('@dnd-kit')) return 'vendor-dnd';
           if (id.includes('@tanstack')) return 'vendor-query';
           if (id.includes('lucide-react')) return 'vendor-icons';

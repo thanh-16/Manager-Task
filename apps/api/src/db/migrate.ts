@@ -83,6 +83,7 @@ export async function runMigrations(connectionString: string): Promise<string[]>
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  dotenv.config({ path: path.resolve(__dirname, '../../../../.env') });
   dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
   const isTest = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
   const databaseUrl = isTest

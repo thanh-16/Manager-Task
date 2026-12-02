@@ -3,12 +3,12 @@ import React from 'react';
 export type BadgeColor = 'slate' | 'blue' | 'amber' | 'purple' | 'emerald' | 'rose';
 
 const COLOR_STYLES: Record<BadgeColor, string> = {
-  slate: 'bg-[#f1efe9] text-[#4c4a44] border-[#e2dfd7]',
-  blue: 'bg-[#e8f2fc] text-[#175ea8] border-[#cfe3f7]',
-  amber: 'bg-[#faf1df] text-[#8a4d0e] border-[#edd9b4]',
-  purple: 'bg-[#f3eefc] text-[#5e349c] border-[#dfd4f5]',
-  emerald: 'bg-[#e8f5ee] text-[#15663d] border-[#cae6d6]',
-  rose: 'bg-[#fceeed] text-[#a92f25] border-[#f4d2cf]'
+  slate: 'bg-[var(--badge-slate-bg)] text-[var(--badge-slate-text)] border-[var(--badge-slate-border)]',
+  blue: 'bg-[var(--badge-blue-bg)] text-[var(--badge-blue-text)] border-[var(--badge-blue-border)]',
+  amber: 'bg-[var(--badge-amber-bg)] text-[var(--badge-amber-text)] border-[var(--badge-amber-border)]',
+  purple: 'bg-[var(--badge-purple-bg)] text-[var(--badge-purple-text)] border-[var(--badge-purple-border)]',
+  emerald: 'bg-[var(--badge-emerald-bg)] text-[var(--badge-emerald-text)] border-[var(--badge-emerald-border)]',
+  rose: 'bg-[var(--badge-rose-bg)] text-[var(--badge-rose-text)] border-[var(--badge-rose-border)]'
 };
 
 export function Badge({

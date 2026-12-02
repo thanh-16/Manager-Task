@@ -2113,13 +2113,19 @@ describe('7. CommandPalette Debounced Search, keepPreviousData & Arrow Navigatio
     });
 
     await within(dialog).findByText('Kết quả cho "NavHit"');
-    expect(within(dialog).getByText('NavHitOne')).toBeInTheDocument();
-    expect(within(dialog).getByText('NavHitTwo')).toBeInTheDocument();
+    const hitOneTitle = within(dialog).getByText(
+      (_, el) => el?.tagName === 'SPAN' && el.textContent === 'NavHitOne'
+    );
+    const hitTwoTitle = within(dialog).getByText(
+      (_, el) => el?.tagName === 'SPAN' && el.textContent === 'NavHitTwo'
+    );
+    expect(hitOneTitle).toBeInTheDocument();
+    expect(hitTwoTitle).toBeInTheDocument();
 
     fireEvent.keyDown(input, { key: 'ArrowDown' });
-    expect(within(dialog).getByText('NavHitTwo').closest('button')).toHaveClass('bg-accent-soft');
+    expect(hitTwoTitle.closest('button')).toHaveClass('bg-accent-soft');
     fireEvent.keyDown(input, { key: 'ArrowUp' });
-    expect(within(dialog).getByText('NavHitOne').closest('button')).toHaveClass('bg-accent-soft');
+    expect(hitOneTitle.closest('button')).toHaveClass('bg-accent-soft');
 
     fireEvent.keyDown(input, { key: 'Enter' });
     await waitFor(() => {

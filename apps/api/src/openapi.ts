@@ -97,6 +97,78 @@ export function buildOpenApiSpec(serverUrl?: string) {
               { type: 'null' }
             ]
           }
+        },
+        DatabaseViewFilter: {
+          type: 'object',
+          required: ['propertyKey', 'operator'],
+          properties: {
+            propertyKey: { type: 'string', minLength: 1, maxLength: 64 },
+            operator: {
+              type: 'string',
+              enum: ['eq', 'neq', 'contains', 'in', 'is_empty', 'is_not_empty', 'gt', 'lt']
+            },
+            value: {
+              oneOf: [
+                { type: 'string', maxLength: 500 },
+                { type: 'number' },
+                { type: 'boolean' },
+                {
+                  type: 'array',
+                  maxItems: 50,
+                  items: {
+                    oneOf: [{ type: 'string', maxLength: 100 }, { type: 'number' }, { type: 'boolean' }]
+                  }
+                },
+                { type: 'null' }
+              ]
+            }
+          }
+        },
+        DatabaseViewSort: {
+          type: 'object',
+          required: ['propertyKey'],
+          properties: {
+            propertyKey: { type: 'string', minLength: 1, maxLength: 64 },
+            direction: { type: 'string', enum: ['asc', 'desc'], default: 'asc' }
+          }
+        },
+        DatabaseViewConfig: {
+          type: 'object',
+          properties: {
+            columnWidths: {
+              type: 'object',
+              maxProperties: 60,
+              additionalProperties: { type: 'integer', minimum: 60, maximum: 1200 }
+            },
+            columnCalculations: {
+              type: 'object',
+              maxProperties: 60,
+              additionalProperties: {
+                type: 'string',
+                enum: [
+                  'none',
+                  'count',
+                  'count_values',
+                  'count_empty',
+                  'percent_empty',
+                  'percent_not_empty',
+                  'sum',
+                  'avg',
+                  'min',
+                  'max'
+                ]
+              }
+            },
+            collapsedGroups: {
+              type: 'array',
+              maxItems: 100,
+              items: { type: 'string', minLength: 1, maxLength: 64 }
+            },
+            hideEmptyGroups: { type: 'boolean' },
+            calendarMode: { type: 'string', enum: ['month', 'week'] },
+            galleryCover: { type: 'string', enum: ['none', 'content', 'cover'] },
+            timelineShowTable: { type: 'boolean' }
+          }
         }
       }
     },
@@ -417,6 +489,11 @@ export function buildOpenApiSpec(serverUrl?: string) {
               parentPageId: { type: ['string', 'null'], format: 'uuid' },
               title: { type: 'string', minLength: 1, maxLength: 200, default: 'Untitled' },
               icon: { type: ['string', 'null'], maxLength: 32 },
+              coverImage: { type: ['string', 'null'], maxLength: 500 },
+              coverPosition: { type: 'integer', minimum: 0, maximum: 100 },
+              fullWidth: { type: 'boolean' },
+              smallText: { type: 'boolean' },
+              fontFamily: { type: 'string', enum: ['sans', 'serif', 'mono'] },
               contentJson: { $ref: '#/components/schemas/TipTapDoc' },
               markdown: { type: 'string', maxLength: 200000 }
             }
@@ -454,8 +531,15 @@ export function buildOpenApiSpec(serverUrl?: string) {
             properties: {
               title: { type: 'string', minLength: 1, maxLength: 200 },
               icon: { type: ['string', 'null'], maxLength: 32 },
+              coverImage: { type: ['string', 'null'], maxLength: 500 },
+              coverPosition: { type: 'integer', minimum: 0, maximum: 100 },
+              fullWidth: { type: 'boolean' },
+              smallText: { type: 'boolean' },
+              fontFamily: { type: 'string', enum: ['sans', 'serif', 'mono'] },
               contentJson: { $ref: '#/components/schemas/TipTapDoc' },
-              rowVersion: { type: 'integer', minimum: 1 }
+              rowVersion: { type: 'integer', minimum: 1 },
+              yjsSnapshot: { type: 'boolean' },
+              yjsEpoch: { type: 'integer', minimum: 1 }
             }
           }),
           responses: {
@@ -591,6 +675,106 @@ export function buildOpenApiSpec(serverUrl?: string) {
           }
         }
       },
+      '/api/v1/favorites': {
+        get: {
+          summary: 'List active starred pages and databases accessible to the authenticated user',
+          security: userAuth,
+          responses: {
+            '200': { description: 'User favorites list' },
+            '401': errResp('Unauthorized')
+          }
+        },
+        post: {
+          summary: 'Star a page or task database for the authenticated user (idempotent)',
+          security: userAuth,
+          requestBody: jsonReqBody({
+            type: 'object',
+            required: ['targetType', 'targetId'],
+            properties: {
+              targetType: { type: 'string', enum: ['page', 'database'] },
+              targetId: { type: 'string', format: 'uuid' }
+            }
+          }),
+          responses: {
+            '200': { description: 'Favorite saved' },
+            '400': errResp('Invalid JSON body'),
+            '401': errResp('Unauthorized'),
+            '403': errResp('Private space access denied'),
+            '404': errResp('Target page or database not found'),
+            '422': errResp('Validation failed')
+          }
+        }
+      },
+      '/api/v1/favorites/{targetType}/{targetId}': {
+        delete: {
+          summary: 'Remove a starred page or task database (idempotent)',
+          security: userAuth,
+          parameters: [
+            {
+              name: 'targetType',
+              in: 'path',
+              required: true,
+              description: 'Target kind (page or database)',
+              schema: { type: 'string', enum: ['page', 'database'] }
+            },
+            uuidPathParam('targetId', 'Page or database ID')
+          ],
+          responses: {
+            '200': { description: 'Favorite removed' },
+            '400': errResp('Invalid targetType or UUID'),
+            '401': errResp('Unauthorized'),
+            '403': errResp('CSRF origin denied')
+          }
+        }
+      },
+      '/api/v1/uploads': {
+        post: {
+          summary: 'Upload an image (PNG, JPEG, GIF, WebP, max 5 MiB) scoped to the active workspace',
+          security: userAuth,
+          requestBody: {
+            required: true,
+            content: {
+              'multipart/form-data': {
+                schema: {
+                  type: 'object',
+                  required: ['file'],
+                  properties: {
+                    file: { type: 'string', format: 'binary' }
+                  }
+                }
+              }
+            }
+          },
+          responses: {
+            '201': { description: 'Image uploaded' },
+            '400': errResp('Invalid multipart payload, empty file, or unsupported file type'),
+            '401': errResp('Unauthorized'),
+            '403': errResp('Forbidden (viewer role or CSRF origin denied)'),
+            '413': errResp('Image exceeds 5 MiB maximum size limit')
+          }
+        }
+      },
+      '/api/v1/uploads/{uploadId}': {
+        get: {
+          summary: 'Fetch uploaded image binary (workspace-scoped, nosniff)',
+          security: userAuth,
+          parameters: [uuidPathParam('uploadId', 'Upload ID')],
+          responses: {
+            '200': {
+              description: 'Raw image bytes',
+              content: {
+                'image/png': { schema: { type: 'string', format: 'binary' } },
+                'image/jpeg': { schema: { type: 'string', format: 'binary' } },
+                'image/gif': { schema: { type: 'string', format: 'binary' } },
+                'image/webp': { schema: { type: 'string', format: 'binary' } }
+              }
+            },
+            '400': errResp('Invalid UUID'),
+            '401': errResp('Unauthorized'),
+            '404': errResp('Upload not found in active workspace')
+          }
+        }
+      },
       '/api/v1/databases': {
         get: {
           summary: 'List task databases in accessible spaces',
@@ -636,19 +820,41 @@ export function buildOpenApiSpec(serverUrl?: string) {
             {
               name: 'sortBy',
               in: 'query',
-              schema: { type: 'string', enum: ['position', 'title', 'dueDate', 'updatedAt', 'priority'], default: 'position' }
+              schema: {
+                type: 'string',
+                enum: ['position', 'title', 'startDate', 'dueDate', 'updatedAt', 'priority'],
+                default: 'position'
+              }
             },
             { name: 'sortDir', in: 'query', schema: { type: 'string', enum: ['asc', 'desc'], default: 'asc' } },
             { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 } },
             { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0, default: 0 } },
-            { name: 'cursor', in: 'query', schema: { type: 'string' } }
+            { name: 'cursor', in: 'query', schema: { type: 'string' } },
+            {
+              name: 'filters',
+              in: 'query',
+              description: 'JSON-encoded DatabaseViewFilter[] (max 20 rules)',
+              schema: { type: 'string' }
+            },
+            {
+              name: 'sorts',
+              in: 'query',
+              description: 'JSON-encoded DatabaseViewSort[] (max 10 rules)',
+              schema: { type: 'string' }
+            },
+            {
+              name: 'viewId',
+              in: 'query',
+              description: 'Optional saved view ID; applies saved view filters/sorts when filters/sorts params are omitted',
+              schema: { type: 'string', format: 'uuid' }
+            }
           ],
           responses: {
             '200': { description: 'Database payload with pagination and customValues' },
-            '400': errResp('Invalid UUID, sort parameter, pagination, or cursor'),
+            '400': errResp('Invalid UUID, filters, sorts, sort parameter, pagination, or cursor'),
             '401': errResp('Unauthorized'),
             '403': errResp('Private space access denied'),
-            '404': errResp('Database not found')
+            '404': errResp('Database or view not found')
           }
         },
         patch: {
@@ -780,7 +986,7 @@ export function buildOpenApiSpec(serverUrl?: string) {
       },
       '/api/v1/databases/{databaseId}/views': {
         post: {
-          summary: 'Create a database view (board, table, list, or timeline)',
+          summary: 'Create a database view (board, table, list, timeline, calendar, or gallery)',
           security: userAuth,
           parameters: [uuidPathParam('databaseId', 'Database ID')],
           requestBody: jsonReqBody({
@@ -788,15 +994,16 @@ export function buildOpenApiSpec(serverUrl?: string) {
             required: ['name', 'type'],
             properties: {
               name: { type: 'string', minLength: 1, maxLength: 80 },
-              type: { type: 'string', enum: ['table', 'board', 'list', 'timeline'] },
+              type: { type: 'string', enum: ['table', 'board', 'list', 'timeline', 'calendar', 'gallery'] },
               groupByPropertyId: { type: ['string', 'null'], format: 'uuid' },
-              filtersJson: { type: 'array', maxItems: 20 },
-              sortsJson: { type: 'array', maxItems: 10 },
+              filtersJson: { type: 'array', maxItems: 20, items: { $ref: '#/components/schemas/DatabaseViewFilter' } },
+              sortsJson: { type: 'array', maxItems: 10, items: { $ref: '#/components/schemas/DatabaseViewSort' } },
               visiblePropertyKeys: {
                 type: 'array',
                 maxItems: 50,
                 items: { type: 'string', minLength: 1, maxLength: 64 }
-              }
+              },
+              configJson: { $ref: '#/components/schemas/DatabaseViewConfig' }
             }
           }),
           responses: {
@@ -818,15 +1025,16 @@ export function buildOpenApiSpec(serverUrl?: string) {
             type: 'object',
             properties: {
               name: { type: 'string', minLength: 1, maxLength: 80 },
-              type: { type: 'string', enum: ['table', 'board', 'list', 'timeline'] },
+              type: { type: 'string', enum: ['table', 'board', 'list', 'timeline', 'calendar', 'gallery'] },
               groupByPropertyId: { type: ['string', 'null'], format: 'uuid' },
-              filtersJson: { type: 'array', maxItems: 20 },
-              sortsJson: { type: 'array', maxItems: 10 },
+              filtersJson: { type: 'array', maxItems: 20, items: { $ref: '#/components/schemas/DatabaseViewFilter' } },
+              sortsJson: { type: 'array', maxItems: 10, items: { $ref: '#/components/schemas/DatabaseViewSort' } },
               visiblePropertyKeys: {
                 type: 'array',
                 maxItems: 50,
                 items: { type: 'string', minLength: 1, maxLength: 64 }
-              }
+              },
+              configJson: { $ref: '#/components/schemas/DatabaseViewConfig' }
             }
           }),
           responses: {
@@ -878,6 +1086,56 @@ export function buildOpenApiSpec(serverUrl?: string) {
             '403': errResp('Forbidden or private space access denied'),
             '404': errResp('Database not found'),
             '422': errResp('Validation failed, markdown too deep, invalid date order, or invalid customValues')
+          }
+        }
+      },
+      '/api/v1/databases/{databaseId}/items/bulk-update': {
+        post: {
+          summary: 'Atomically bulk-update unlocked Task Items in a database (skips locked task pages)',
+          security: userAuth,
+          parameters: [uuidPathParam('databaseId', 'Database ID')],
+          requestBody: jsonReqBody({
+            type: 'object',
+            required: ['itemIds'],
+            properties: {
+              itemIds: { type: 'array', minItems: 1, maxItems: 200, items: { type: 'string', format: 'uuid' } },
+              statusKey: { type: 'string', minLength: 1, maxLength: 40 },
+              priorityKey: { type: 'string', minLength: 1, maxLength: 40 },
+              assigneeId: { type: ['string', 'null'], format: 'uuid' },
+              startDate: { type: ['string', 'null'], format: 'date-time' },
+              dueDate: { type: ['string', 'null'], format: 'date-time' },
+              customValues: { $ref: '#/components/schemas/CustomValuesMap' }
+            }
+          }),
+          responses: {
+            '200': { description: 'Bulk update result with updatedIds and skippedLockedIds' },
+            '400': errResp('Invalid UUID or JSON'),
+            '401': errResp('Unauthorized'),
+            '403': errResp('Forbidden or private space access denied'),
+            '404': errResp('Database not found'),
+            '422': errResp('Validation failed, invalid date order, or invalid customValues')
+          }
+        }
+      },
+      '/api/v1/databases/{databaseId}/items/bulk-delete': {
+        post: {
+          summary: 'Atomically bulk soft-delete unlocked Task Items and their backing pages (skips locked pages)',
+          security: userAuth,
+          parameters: [uuidPathParam('databaseId', 'Database ID')],
+          requestBody: jsonReqBody({
+            type: 'object',
+            required: ['itemIds'],
+            properties: {
+              itemIds: { type: 'array', minItems: 1, maxItems: 200, items: { type: 'string', format: 'uuid' } }
+            }
+          }),
+          responses: {
+            '200': { description: 'Bulk delete result with deletedIds and skippedLockedIds' },
+            '400': errResp('Invalid UUID or JSON'),
+            '401': errResp('Unauthorized'),
+            '403': errResp('Forbidden or private space access denied'),
+            '404': errResp('Database not found'),
+            '422': errResp('Validation failed')
           }
         }
       },
@@ -967,9 +1225,16 @@ export function buildOpenApiSpec(serverUrl?: string) {
           security: userAuth,
           parameters: [
             { name: 'q', in: 'query', schema: { type: 'string' } },
-            { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 50, default: 20 } }
+            { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 50, default: 20 } },
+            { name: 'spaceId', in: 'query', schema: { type: 'string', format: 'uuid' } },
+            { name: 'kind', in: 'query', schema: { type: 'string', enum: ['page', 'task', 'database'] } },
+            { name: 'titleOnly', in: 'query', schema: { type: 'boolean', default: false } }
           ],
-          responses: { '200': { description: 'Search results' }, '401': errResp('Unauthorized') }
+          responses: {
+            '200': { description: 'Search results enriched with spaceName and databaseName' },
+            '400': errResp('Invalid spaceId, kind, or titleOnly query parameter'),
+            '401': errResp('Unauthorized')
+          }
         }
       },
       '/api/v1/pages/{pageId}/comments': {
@@ -989,7 +1254,7 @@ export function buildOpenApiSpec(serverUrl?: string) {
           }
         },
         post: {
-          summary: 'Post a comment or threaded reply',
+          summary: 'Post a comment, inline anchored comment, or threaded reply',
           security: userAuth,
           parameters: [uuidPathParam('pageId', 'Page ID')],
           requestBody: jsonReqBody({
@@ -997,7 +1262,11 @@ export function buildOpenApiSpec(serverUrl?: string) {
             required: ['body'],
             properties: {
               body: { type: 'string', minLength: 1, maxLength: 5000 },
-              parentCommentId: { type: ['string', 'null'], format: 'uuid' }
+              parentCommentId: { type: ['string', 'null'], format: 'uuid' },
+              anchorId: { type: ['string', 'null'], minLength: 1, maxLength: 64 },
+              anchorText: { type: ['string', 'null'], minLength: 1, maxLength: 2000 },
+              anchorFrom: { type: ['integer', 'null'], minimum: 0, maximum: 2147483647 },
+              anchorTo: { type: ['integer', 'null'], minimum: 0, maximum: 2147483647 }
             }
           }),
           responses: {
@@ -1039,6 +1308,181 @@ export function buildOpenApiSpec(serverUrl?: string) {
             '401': errResp('Unauthorized'),
             '403': errResp('Forbidden'),
             '404': errResp('Comment or backing page not found')
+          }
+        }
+      },
+      '/api/v1/notifications': {
+        get: {
+          summary: 'List personal inbox notifications (generates idempotent UTC+7 due_soon alerts)',
+          security: userAuth,
+          parameters: [
+            { name: 'unreadOnly', in: 'query', schema: { type: 'boolean' } },
+            {
+              name: 'type',
+              in: 'query',
+              schema: { type: 'string', enum: ['mention', 'task_assigned', 'comment_reply', 'due_soon'] }
+            },
+            { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 50 } },
+            { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0, default: 0 } }
+          ],
+          responses: {
+            '200': { description: 'Paginated notifications list and unread count' },
+            '400': errResp('Invalid query parameters'),
+            '401': errResp('Unauthorized')
+          }
+        }
+      },
+      '/api/v1/notifications/unread-count': {
+        get: {
+          summary: 'Get unread notification count (generates idempotent UTC+7 due_soon alerts)',
+          security: userAuth,
+          responses: {
+            '200': { description: 'Unread notification count' },
+            '401': errResp('Unauthorized')
+          }
+        }
+      },
+      '/api/v1/notifications/{id}/read': {
+        patch: {
+          summary: 'Mark a notification read or unread',
+          security: userAuth,
+          parameters: [uuidPathParam('id', 'Notification ID')],
+          requestBody: jsonReqBody(
+            {
+              type: 'object',
+              properties: {
+                isRead: { type: 'boolean', default: true }
+              }
+            },
+            false
+          ),
+          responses: {
+            '200': { description: 'Notification updated' },
+            '400': errResp('Invalid UUID or JSON'),
+            '401': errResp('Unauthorized'),
+            '404': errResp('Notification not found'),
+            '422': errResp('Validation failed')
+          }
+        }
+      },
+      '/api/v1/notifications/read-all': {
+        post: {
+          summary: 'Mark all visible unread notifications as read for the current user',
+          security: userAuth,
+          responses: {
+            '200': { description: 'Count of notifications marked as read' },
+            '401': errResp('Unauthorized')
+          }
+        }
+      },
+      '/api/v1/pages/{pageId}/activity': {
+        get: {
+          summary: 'List paginated activity timeline for a page (includes linked task item activity)',
+          security: userAuth,
+          parameters: [
+            uuidPathParam('pageId', 'Page ID'),
+            { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 50 } },
+            { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0, default: 0 } }
+          ],
+          responses: {
+            '200': { description: 'Paginated activity entries' },
+            '400': errResp('Invalid UUID or query parameters'),
+            '401': errResp('Unauthorized'),
+            '403': errResp('Private space access denied'),
+            '404': errResp('Page not found')
+          }
+        }
+      },
+      '/api/v1/databases/{databaseId}/items/{itemId}/activity': {
+        get: {
+          summary: 'List paginated activity timeline for a task item and its backing page',
+          security: userAuth,
+          parameters: [
+            uuidPathParam('databaseId', 'Database ID'),
+            uuidPathParam('itemId', 'Task Item ID'),
+            { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 50 } },
+            { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0, default: 0 } }
+          ],
+          responses: {
+            '200': { description: 'Paginated activity entries' },
+            '400': errResp('Invalid UUID or query parameters'),
+            '401': errResp('Unauthorized'),
+            '403': errResp('Private space access denied'),
+            '404': errResp('Database or task item not found')
+          }
+        }
+      },
+      '/api/v1/pages/{pageId}/versions': {
+        get: {
+          summary: 'List paginated version history snapshots for a page (newest first)',
+          security: userAuth,
+          parameters: [
+            uuidPathParam('pageId', 'Page ID'),
+            { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 50 } },
+            { name: 'offset', in: 'query', schema: { type: 'integer', minimum: 0, default: 0 } }
+          ],
+          responses: {
+            '200': { description: 'Paginated page version summaries' },
+            '400': errResp('Invalid UUID or query parameters'),
+            '401': errResp('Unauthorized'),
+            '403': errResp('Private space access denied'),
+            '404': errResp('Page not found')
+          }
+        },
+        post: {
+          summary: 'Create a manual page version snapshot',
+          security: userAuth,
+          parameters: [uuidPathParam('pageId', 'Page ID')],
+          requestBody: jsonReqBody(
+            {
+              type: 'object',
+              properties: {
+                snapshotReason: { type: 'string', enum: ['manual', 'auto'], default: 'manual' }
+              }
+            },
+            false
+          ),
+          responses: {
+            '201': { description: 'Version snapshot created' },
+            '400': errResp('Invalid UUID or JSON'),
+            '401': errResp('Unauthorized'),
+            '403': errResp('Forbidden, private space denied, or page locked'),
+            '404': errResp('Page not found'),
+            '422': errResp('Validation failed')
+          }
+        }
+      },
+      '/api/v1/pages/{pageId}/versions/{versionId}': {
+        get: {
+          summary: 'Fetch full snapshot details (including contentJson and contentMarkdown) for a page version',
+          security: userAuth,
+          parameters: [
+            uuidPathParam('pageId', 'Page ID'),
+            uuidPathParam('versionId', 'Version ID')
+          ],
+          responses: {
+            '200': { description: 'Page version detail' },
+            '400': errResp('Invalid UUID'),
+            '401': errResp('Unauthorized'),
+            '403': errResp('Private space access denied'),
+            '404': errResp('Page or version not found')
+          }
+        }
+      },
+      '/api/v1/pages/{pageId}/versions/{versionId}/restore': {
+        post: {
+          summary: 'Restore a page to a historical version (creates pre_restore snapshot and clears ydoc)',
+          security: userAuth,
+          parameters: [
+            uuidPathParam('pageId', 'Page ID'),
+            uuidPathParam('versionId', 'Version ID')
+          ],
+          responses: {
+            '200': { description: 'Page restored along with preRestoreVersion and restoredFromVersion metadata' },
+            '400': errResp('Invalid UUID'),
+            '401': errResp('Unauthorized'),
+            '403': errResp('Forbidden, private space denied, or page locked'),
+            '404': errResp('Page or version not found')
           }
         }
       },

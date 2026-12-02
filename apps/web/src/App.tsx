@@ -9,6 +9,7 @@ import {
   setQueryCacheClearer,
   setUnauthorizedHandler
 } from './lib/api';
+import { InboxPage } from './pages/InboxPage';
 import { LoginPage } from './pages/LoginPage';
 import { SpaceHomePage } from './pages/SpaceHomePage';
 import { TrashPage } from './pages/TrashPage';
@@ -221,10 +222,14 @@ function AuthBootstrap({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }
 
-function RequireAuthGuard({ children }: { children: React.ReactNode }) {
+export function RequireAuthGuard({ children }: { children: React.ReactNode }) {
   const session = useWorkspaceStore((s) => s.session);
+  const isLoggingOut = useWorkspaceStore((s) => s.isLoggingOut);
   const location = useLocation();
   if (!session) {
+    if (isLoggingOut) {
+      return <Navigate to="/login" replace />;
+    }
     const currentPath = `${location.pathname}${location.search}`;
     if (
       currentPath &&
@@ -285,6 +290,7 @@ export function App() {
                     </Suspense>
                   }
                 />
+                <Route path="inbox" element={<InboxPage />} />
                 <Route path="trash" element={<TrashPage />} />
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Route>

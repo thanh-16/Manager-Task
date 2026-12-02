@@ -30,7 +30,8 @@ import {
 import { AppError, assertUuid, formatZodErrors } from '../../lib/errors.js';
 import { AgentRateLimiter, type TrustedMcpDispatchMap } from '../../lib/agentRateLimit.js';
 import { generateTailPositionWithRebalance } from '../../lib/fractionalRebalance.js';
-import { resolveSpaceBroadcastScope } from '../../lib/realtimeBus.js';
+import { stripPageYdoc } from '../../lib/pageSerializer.js';
+import { resolveSpaceBroadcastScope, type YjsResetGuard } from '../../lib/realtimeBus.js';
 import { getAgentKey, requireAgentKey, requireAgentScope } from '../../middleware/agentAuth.js';
 import { createGlobalErrorHandler } from '../../middleware/errorHandler.js';
 import {
@@ -805,14 +806,20 @@ export function createAgentRouter(deps: AppDeps, options?: AgentRouterOptions): 
     const parsedDueDate = parseValidDueDate(body.dueDate);
     assertValidDateOrder(parsedStartDate ?? null, parsedDueDate ?? null);
 
-    const outcome = await runIdempotentAgentTx({
-      db: deps.db,
-      key,
-      idempotencyKey,
-      requestHash,
-      statusCode: 200,
-      work: async (tx) => {
-        const now = new Date();
+    const modifiesContent = body.replaceMarkdown !== undefined || body.appendMarkdown !== undefined;
+    let activeResetGuard: YjsResetGuard | undefined;
+    let outcome: Awaited<ReturnType<typeof runIdempotentAgentTx>>;
+    try {
+      outcome = await runIdempotentAgentTx({
+        db: deps.db,
+        key,
+        idempotencyKey,
+        requestHash,
+        statusCode: 200,
+        work: async (tx) => {
+          activeResetGuard?.abort();
+          activeResetGuard = undefined;
+          const now = new Date();
         // Step 1: Unlocked lookup to resolve parent databaseId & spaceId cleanly
         const targetMetaRows = await tx
           .select({
@@ -1020,6 +1027,10 @@ export function createAgentRouter(deps: AppDeps, options?: AgentRouterOptions): 
         if (body.startDate !== undefined) itemPatch.startDate = parsedStartDate ?? null;
         if (body.dueDate !== undefined) itemPatch.dueDate = parsedDueDate ?? null;
 
+        if (modifiesContent) {
+          activeResetGuard = deps.realtime.beginYjsReset?.(lockedItem.pageId);
+        }
+
         // Step 5 (Level 10): Lock backing page FOR UPDATE AFTER all Level 9 database_items locks/rebalance complete
         const lockedPageRows = await tx
           .select({
@@ -1085,6 +1096,7 @@ export function createAgentRouter(deps: AppDeps, options?: AgentRouterOptions): 
           if (nextDoc !== undefined) {
             pagePatch.contentJson = nextDoc;
             pagePatch.plainText = extractPlainTextFromTipTap(nextDoc);
+            pagePatch.ydoc = null;
           }
           const p = await tx.update(pages).set(pagePatch).where(eq(pages.id, existing.pageId)).returning();
           nextPageVersion = p[0]!.rowVersion;
@@ -1106,6 +1118,15 @@ export function createAgentRouter(deps: AppDeps, options?: AgentRouterOptions): 
           payload,
           afterCommit: async () => {
             const scope = await resolveSpaceBroadcastScope(deps.db, key.workspaceId, lockedDb.spaceId);
+            if (nextDoc !== undefined) {
+              await activeResetGuard?.commit({
+                workspaceId: key.workspaceId,
+                rowVersion: nextPageVersion,
+                reason: 'agent_update',
+                actorId: key.createdById,
+                scope
+              });
+            }
             deps.realtime.broadcastWorkspace(
               key.workspaceId,
               {
@@ -1137,14 +1158,23 @@ export function createAgentRouter(deps: AppDeps, options?: AgentRouterOptions): 
           }
         };
       }
-    });
+      });
+    } catch (err) {
+      activeResetGuard?.abort();
+      throw err;
+    }
 
     if (outcome.replayed) {
+      activeResetGuard?.abort();
       c.header('X-Idempotency-Replayed', 'true');
       return c.json(outcome.payload, outcome.statusCode);
     }
 
-    await outcome.afterCommit?.();
+    try {
+      await outcome.afterCommit?.();
+    } finally {
+      activeResetGuard?.abort();
+    }
     return c.json(outcome.payload, outcome.statusCode);
   });
 
@@ -1243,7 +1273,7 @@ export function createAgentRouter(deps: AppDeps, options?: AgentRouterOptions): 
 
     return c.json({
       page: {
-        ...page,
+        ...stripPageYdoc(page),
         markdown: tipTapDocToMarkdown(page.contentJson as TipTapDoc)
       },
       url: `/pages/${page.id}`
@@ -1415,7 +1445,7 @@ export function createAgentRouter(deps: AppDeps, options?: AgentRouterOptions): 
           .returning();
 
         const page = inserted[0]!;
-        const payload = { page, url: `/pages/${page.id}` };
+        const payload = { page: stripPageYdoc(page), url: `/pages/${page.id}` };
 
         return {
           payload,
@@ -1456,178 +1486,202 @@ export function createAgentRouter(deps: AppDeps, options?: AgentRouterOptions): 
     );
     const requestHash = await computeAgentRequestHash('PATCH', '/api/v1/agent/pages/:pageId', { pageId }, parsedRaw);
 
-    const outcome = await runIdempotentAgentTx({
-      db: deps.db,
-      key,
-      idempotencyKey,
-      requestHash,
-      statusCode: 200,
-      work: async (tx) => {
-        const now = new Date();
-        // Unlocked lookup of page spaceId, then Level 6 (spaces FOR SHARE) -> Level 10 (pages FOR UPDATE)
-        const initialPageRows = await tx
-          .select({ spaceId: pages.spaceId })
-          .from(pages)
-          .where(and(eq(pages.id, pageId), eq(pages.workspaceId, key.workspaceId), isNull(pages.deletedAt)))
-          .limit(1);
+    const modifiesContent = body.replaceMarkdown !== undefined || body.appendMarkdown !== undefined;
+    const resetGuard = modifiesContent ? deps.realtime.beginYjsReset?.(pageId) : undefined;
+    let outcome: Awaited<ReturnType<typeof runIdempotentAgentTx>>;
 
-        const expectedSpaceId = initialPageRows[0]?.spaceId;
-        if (!expectedSpaceId) {
-          throw new AppError({
-            status: 404,
-            title: 'Page Not Found',
-            detail: 'Page was not found.',
-            errorCode: 'PAGE_NOT_FOUND'
-          });
-        }
+    try {
+      outcome = await runIdempotentAgentTx({
+        db: deps.db,
+        key,
+        idempotencyKey,
+        requestHash,
+        statusCode: 200,
+        work: async (tx) => {
+          const now = new Date();
+          // Unlocked lookup of page spaceId, then Level 6 (spaces FOR SHARE) -> Level 10 (pages FOR UPDATE)
+          const initialPageRows = await tx
+            .select({ spaceId: pages.spaceId })
+            .from(pages)
+            .where(and(eq(pages.id, pageId), eq(pages.workspaceId, key.workspaceId), isNull(pages.deletedAt)))
+            .limit(1);
 
-        const lockedSpaceRows = await tx
-          .select({ id: spaces.id })
-          .from(spaces)
-          .where(and(eq(spaces.id, expectedSpaceId), eq(spaces.workspaceId, key.workspaceId)))
-          .for('share')
-          .limit(1);
+          const expectedSpaceId = initialPageRows[0]?.spaceId;
+          if (!expectedSpaceId) {
+            throw new AppError({
+              status: 404,
+              title: 'Page Not Found',
+              detail: 'Page was not found.',
+              errorCode: 'PAGE_NOT_FOUND'
+            });
+          }
 
-        if (!lockedSpaceRows[0]) {
-          throw new AppError({
-            status: 404,
-            title: 'Page Not Found',
-            detail: 'Page was not found.',
-            errorCode: 'PAGE_NOT_FOUND'
-          });
-        }
+          const lockedSpaceRows = await tx
+            .select({ id: spaces.id })
+            .from(spaces)
+            .where(and(eq(spaces.id, expectedSpaceId), eq(spaces.workspaceId, key.workspaceId)))
+            .for('share')
+            .limit(1);
 
-        const accessibleSpaceRows = await tx
-          .select({ id: spaces.id })
-          .from(spaces)
-          .where(and(eq(spaces.id, expectedSpaceId), accessibleAgentSpaceFilter(key)))
-          .limit(1);
+          if (!lockedSpaceRows[0]) {
+            throw new AppError({
+              status: 404,
+              title: 'Page Not Found',
+              detail: 'Page was not found.',
+              errorCode: 'PAGE_NOT_FOUND'
+            });
+          }
 
-        if (!accessibleSpaceRows[0]) {
-          throw new AppError({
-            status: 404,
-            title: 'Page Not Found',
-            detail: 'Page was not found.',
-            errorCode: 'PAGE_NOT_FOUND'
-          });
-        }
+          const accessibleSpaceRows = await tx
+            .select({ id: spaces.id })
+            .from(spaces)
+            .where(and(eq(spaces.id, expectedSpaceId), accessibleAgentSpaceFilter(key)))
+            .limit(1);
 
-        const existingRows = await tx
-          .select()
-          .from(pages)
-          .where(and(eq(pages.id, pageId), eq(pages.workspaceId, key.workspaceId), isNull(pages.deletedAt)))
-          .orderBy(asc(pages.id))
-          .for('update')
-          .limit(1);
+          if (!accessibleSpaceRows[0]) {
+            throw new AppError({
+              status: 404,
+              title: 'Page Not Found',
+              detail: 'Page was not found.',
+              errorCode: 'PAGE_NOT_FOUND'
+            });
+          }
 
-        const existing = existingRows[0];
-        if (!existing) {
-          throw new AppError({
-            status: 404,
-            title: 'Page Not Found',
-            detail: 'Page was not found.',
-            errorCode: 'PAGE_NOT_FOUND'
-          });
-        }
-        if (existing.spaceId !== expectedSpaceId) {
-          throw new RetrySpaceLockError();
-        }
-        if (existing.isLocked) {
-          throw new AppError({
-            status: 403,
-            title: 'Page Locked',
-            detail: 'Locked pages cannot be modified by an agent.',
-            errorCode: 'PAGE_LOCKED'
-          });
-        }
+          const existingRows = await tx
+            .select()
+            .from(pages)
+            .where(and(eq(pages.id, pageId), eq(pages.workspaceId, key.workspaceId), isNull(pages.deletedAt)))
+            .orderBy(asc(pages.id))
+            .for('update')
+            .limit(1);
 
-        let nextDoc: TipTapDoc | undefined;
-        if (body.replaceMarkdown !== undefined) {
-          nextDoc = safeMarkdownToTipTapDoc(body.replaceMarkdown);
-        } else if (body.appendMarkdown !== undefined) {
-          const currentDoc = (existing.contentJson as TipTapDoc) || { type: 'doc', content: [] };
-          nextDoc = mergeAndSanitizeAppendMarkdown(currentDoc, body.appendMarkdown);
-        }
+          const existing = existingRows[0];
+          if (!existing) {
+            throw new AppError({
+              status: 404,
+              title: 'Page Not Found',
+              detail: 'Page was not found.',
+              errorCode: 'PAGE_NOT_FOUND'
+            });
+          }
+          if (existing.spaceId !== expectedSpaceId) {
+            throw new RetrySpaceLockError();
+          }
+          if (existing.isLocked) {
+            throw new AppError({
+              status: 403,
+              title: 'Page Locked',
+              detail: 'Locked pages cannot be modified by an agent.',
+              errorCode: 'PAGE_LOCKED'
+            });
+          }
 
-        const pagePatch: Record<string, unknown> = {
-          rowVersion: sql`${pages.rowVersion} + 1`,
-          updatedById: key.createdById,
-          updatedAt: now
-        };
-        if (body.title !== undefined) pagePatch.title = body.title;
-        if (body.icon !== undefined) pagePatch.icon = body.icon;
-        if (nextDoc !== undefined) {
-          pagePatch.contentJson = nextDoc;
-          pagePatch.plainText = extractPlainTextFromTipTap(nextDoc);
-        }
+          let nextDoc: TipTapDoc | undefined;
+          if (body.replaceMarkdown !== undefined) {
+            nextDoc = safeMarkdownToTipTapDoc(body.replaceMarkdown);
+          } else if (body.appendMarkdown !== undefined) {
+            const currentDoc = (existing.contentJson as TipTapDoc) || { type: 'doc', content: [] };
+            nextDoc = mergeAndSanitizeAppendMarkdown(currentDoc, body.appendMarkdown);
+          }
 
-        const updatedRows = await tx.update(pages).set(pagePatch).where(eq(pages.id, pageId)).returning();
-        const updatedPage = updatedRows[0]!;
+          const pagePatch: Record<string, unknown> = {
+            rowVersion: sql`${pages.rowVersion} + 1`,
+            updatedById: key.createdById,
+            updatedAt: now
+          };
+          if (body.title !== undefined) pagePatch.title = body.title;
+          if (body.icon !== undefined) pagePatch.icon = body.icon;
+          if (nextDoc !== undefined) {
+            pagePatch.contentJson = nextDoc;
+            pagePatch.plainText = extractPlainTextFromTipTap(nextDoc);
+            pagePatch.ydoc = null;
+          }
 
-        const linkedRows = await tx
-          .select({ id: databaseItems.id, databaseId: databaseItems.databaseId })
-          .from(databaseItems)
-          .where(and(eq(databaseItems.pageId, pageId), isNull(databaseItems.deletedAt)))
-          .limit(1);
-        const linkedTask = linkedRows[0] ?? null;
+          const updatedRows = await tx.update(pages).set(pagePatch).where(eq(pages.id, pageId)).returning();
+          const updatedPage = updatedRows[0]!;
 
-        return {
-          payload: {
-            page: updatedPage,
-            url: `/pages/${updatedPage.id}`
-          },
-          afterCommit: async () => {
-            const scope = await resolveSpaceBroadcastScope(deps.db, key.workspaceId, updatedPage.spaceId);
-            deps.realtime.broadcastPage(
-              pageId,
-              {
-                type: 'page:updated',
-                workspaceId: key.workspaceId,
+          const linkedRows = await tx
+            .select({ id: databaseItems.id, databaseId: databaseItems.databaseId })
+            .from(databaseItems)
+            .where(and(eq(databaseItems.pageId, pageId), isNull(databaseItems.deletedAt)))
+            .limit(1);
+          const linkedTask = linkedRows[0] ?? null;
+
+          return {
+            payload: {
+              page: stripPageYdoc(updatedPage),
+              url: `/pages/${updatedPage.id}`
+            },
+            afterCommit: async () => {
+              const scope = await resolveSpaceBroadcastScope(deps.db, key.workspaceId, updatedPage.spaceId);
+              if (nextDoc !== undefined) {
+                await resetGuard?.commit({
+                  workspaceId: key.workspaceId,
+                  rowVersion: updatedPage.rowVersion,
+                  reason: 'agent_update',
+                  actorId: key.createdById,
+                  scope
+                });
+              }
+              deps.realtime.broadcastPage(
                 pageId,
-                rowVersion: updatedPage.rowVersion,
-                actorId: key.createdById,
-                source: 'agent',
-                clientId: null
-              },
-              scope
-            );
-            if (!linkedTask && (body.title !== undefined || body.icon !== undefined)) {
-              deps.realtime.broadcastWorkspace(
-                key.workspaceId,
                 {
-                  type: 'tree:changed',
+                  type: 'page:updated',
                   workspaceId: key.workspaceId,
-                  spaceId: updatedPage.spaceId
-                },
-                scope
-              );
-            }
-            if (linkedTask) {
-              deps.realtime.broadcastWorkspace(
-                key.workspaceId,
-                {
-                  type: 'item:upserted',
-                  workspaceId: key.workspaceId,
-                  databaseId: linkedTask.databaseId,
-                  itemId: linkedTask.id,
+                  pageId,
+                  rowVersion: updatedPage.rowVersion,
                   actorId: key.createdById,
                   source: 'agent',
                   clientId: null
                 },
                 scope
               );
+              if (!linkedTask && (body.title !== undefined || body.icon !== undefined)) {
+                deps.realtime.broadcastWorkspace(
+                  key.workspaceId,
+                  {
+                    type: 'tree:changed',
+                    workspaceId: key.workspaceId,
+                    spaceId: updatedPage.spaceId
+                  },
+                  scope
+                );
+              }
+              if (linkedTask) {
+                deps.realtime.broadcastWorkspace(
+                  key.workspaceId,
+                  {
+                    type: 'item:upserted',
+                    workspaceId: key.workspaceId,
+                    databaseId: linkedTask.databaseId,
+                    itemId: linkedTask.id,
+                    actorId: key.createdById,
+                    source: 'agent',
+                    clientId: null
+                  },
+                  scope
+                );
+              }
             }
-          }
-        };
-      }
-    });
+          };
+        }
+      });
+    } catch (err) {
+      resetGuard?.abort();
+      throw err;
+    }
 
     if (outcome.replayed) {
+      resetGuard?.abort();
       c.header('X-Idempotency-Replayed', 'true');
       return c.json(outcome.payload, outcome.statusCode);
     }
 
-    await outcome.afterCommit?.();
+    try {
+      await outcome.afterCommit?.();
+    } finally {
+      resetGuard?.abort();
+    }
     return c.json(outcome.payload, outcome.statusCode);
   });
 

@@ -12,8 +12,10 @@ from e2e_helpers import (
     E2EContext,
     TestCase,
     WsClient,
+    assert_page_version,
     assert_status,
     http_to_ws_url,
+    select_property_option,
     trash_row_for_title,
     visible_sidebar,
 )
@@ -64,7 +66,7 @@ def t3_02_side_peek_edit_and_live_ws_no_self_reset(ctx: E2EContext) -> None:
         drawer.wait_for(timeout=DEFAULT_TIMEOUT_MS)
         new_title = ctx.tag("SidePeekRenamed")
         drawer.get_by_label("Tiêu đề Task").fill(new_title)
-        drawer.get_by_label("Trạng thái").select_option("in_progress")
+        select_property_option(drawer, "Trạng thái", "In Progress")
 
         editor = drawer.locator(Selectors.PROSEMIRROR)
         editor.click()
@@ -371,8 +373,8 @@ def t3_13_concurrent_browser_tabs_409_conflict_reload(ctx: E2EContext) -> None:
         p2 = bctx2.new_page()
         p1.goto(f"{ctx.web_url}/pages/{ep_page['id']}", wait_until="networkidle")
         p2.goto(f"{ctx.web_url}/pages/{ep_page['id']}", wait_until="networkidle")
-        p1.get_by_text("Phiên bản v1").wait_for(timeout=DEFAULT_TIMEOUT_MS)
-        p2.get_by_text("Phiên bản v1").wait_for(timeout=DEFAULT_TIMEOUT_MS)
+        assert_page_version(p1, 1)
+        assert_page_version(p2, 1)
 
         v2_title = ctx.tag("Tab1WinsV2")
         dirty_title = ctx.tag("Tab2Dirty")
@@ -386,16 +388,17 @@ def t3_13_concurrent_browser_tabs_409_conflict_reload(ctx: E2EContext) -> None:
             p2.keyboard.type(dirty_title, delay=40)
 
             p1.get_by_text(Selectors.PAGE_SAVE_DONE).wait_for(timeout=DEFAULT_TIMEOUT_MS)
-            p1.get_by_text("Phiên bản v2").wait_for(timeout=DEFAULT_TIMEOUT_MS)
             p2.locator('div[role="alert"]').wait_for(timeout=DEFAULT_TIMEOUT_MS)
+            assert_page_version(p1, 2)
 
         p2.get_by_role("button", name=Selectors.PAGE_CONFLICT_RELOAD).click()
-        p2.get_by_text("Phiên bản v2").wait_for(timeout=DEFAULT_TIMEOUT_MS)
+        assert_page_version(p2, 2)
         assert p2.get_by_label(Selectors.PAGE_TITLE_INPUT).input_value() == v2_title
 
         v3_title = ctx.tag("Tab2RecoveredV3")
         p2.get_by_label(Selectors.PAGE_TITLE_INPUT).fill(v3_title)
-        p2.get_by_text("Phiên bản v3").wait_for(timeout=DEFAULT_TIMEOUT_MS)
+        p2.get_by_text(Selectors.PAGE_SAVE_DONE).wait_for(timeout=DEFAULT_TIMEOUT_MS)
+        assert_page_version(p2, 3)
     finally:
         bctx1.close()
         bctx2.close()
