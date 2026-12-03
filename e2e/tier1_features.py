@@ -33,6 +33,7 @@ from e2e_helpers import (
     assert_status,
     clear_database_filters,
     drag_kanban_card_to_column,
+    fill_login_credentials,
     fill_property_date,
     http_to_ws_url,
     login_via_ui,
@@ -90,8 +91,7 @@ def t1_01_03_logout_and_token_revocation(ctx: E2EContext) -> None:
     try:
         page = bctx.new_page()
         page.goto(f"{ctx.web_url}/login", wait_until="networkidle")
-        page.locator(Selectors.LOGIN_EMAIL_INPUT).fill(email)
-        page.locator(Selectors.LOGIN_PASSWORD_INPUT).fill(password)
+        fill_login_credentials(page, email, password)
         page.get_by_role("button", name=Selectors.LOGIN_SUBMIT_BTN).click()
         page.wait_for_selector("text=Bảng công việc", timeout=DEFAULT_TIMEOUT_MS)
 
@@ -165,8 +165,7 @@ def t1_01_05_password_change_and_relogin(ctx: E2EContext) -> None:
     try:
         page = bctx.new_page()
         page.goto(f"{ctx.web_url}/login", wait_until="networkidle")
-        page.locator(Selectors.LOGIN_EMAIL_INPUT).fill(email)
-        page.locator(Selectors.LOGIN_PASSWORD_INPUT).fill(new_password)
+        fill_login_credentials(page, email, new_password)
         page.get_by_role("button", name=Selectors.LOGIN_SUBMIT_BTN).click()
         page.wait_for_selector("text=Bảng công việc", timeout=DEFAULT_TIMEOUT_MS)
     finally:
@@ -210,8 +209,7 @@ def t1_02_01_admin_creates_member_via_settings_ui(ctx: E2EContext) -> None:
         try:
             p2 = bctx2.new_page()
             p2.goto(f"{ctx.web_url}/login", wait_until="networkidle")
-            p2.locator(Selectors.LOGIN_EMAIL_INPUT).fill(email)
-            p2.locator(Selectors.LOGIN_PASSWORD_INPUT).fill(password)
+            fill_login_credentials(p2, email, password)
             p2.get_by_role("button", name=Selectors.LOGIN_SUBMIT_BTN).click()
             p2.wait_for_selector("text=Bảng công việc", timeout=DEFAULT_TIMEOUT_MS)
         finally:

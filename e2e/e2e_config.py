@@ -166,8 +166,9 @@ AGENT_SCOPES = ("pages:read", "pages:write", "tasks:read", "tasks:write", "comme
 class Selectors:
     """Centralized resilient UI selectors matching apps/web/src/**."""
 
-    # Login
+    # Login (Notion 2-step flow: Step 1 email -> "Tiếp tục" -> Step 2 password -> submit)
     LOGIN_EMAIL_INPUT = "#login-email"
+    LOGIN_CONTINUE_BTN = "Tiếp tục"
     LOGIN_PASSWORD_INPUT = "#login-password"
     LOGIN_SUBMIT_BTN = "Đăng nhập vào Workspace"
 

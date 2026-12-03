@@ -20,6 +20,8 @@ from notion_parity_helpers import (
     drag_by_offset,
     drag_locator_to_locator,
     ensure_realtime_connected,
+    ensure_timeline_tab,
+    extract_api_list,
     fetch_binary,
     iso_date_offset,
     iso_datetime_offset,
@@ -28,6 +30,7 @@ from notion_parity_helpers import (
     open_command_palette,
     open_page_more_menu,
     open_slash_menu_and_pick,
+    pick_emoji_in_picker,
     select_editor_text,
     set_theme_mode_via_ui,
     track_favorite,
@@ -151,8 +154,10 @@ def np_t3_03_page_appearance_menu_title_flow_and_reload(ctx: E2EContext) -> None
         # Set Emoji icon & Cover banner
         title_inp = page.get_by_label(Selectors.PAGE_TITLE_INPUT)
         title_inp.hover()
-        page.get_by_role("button", name=re.compile(r"thêm biểu tượng|đổi biểu tượng|icon", re.I)).first.click()
-        page.get_by_role("button", name=re.compile(r"🚀|🔥")).first.click()
+        page.locator("main").get_by_role(
+            "button", name=re.compile(r"đổi biểu tượng trang|thêm biểu tượng", re.I)
+        ).first.click()
+        pick_emoji_in_picker(page, re.compile(r"🚀|🔥"))
         title_inp.hover()
         page.get_by_role("button", name=re.compile(r"thêm ảnh bìa|add cover", re.I)).first.click()
 
@@ -235,7 +240,15 @@ def np_t3_04_bubble_menu_inline_comment_and_inbox_notification(ctx: E2EContext) 
         pm.get_by_text(doc["title"], exact=False).or_(pm.get_by_text("sign off", exact=False)).first.click()
         pm.wait_for_url(f"**/pages/{doc['id']}**", timeout=DEFAULT_TIMEOUT_MS)
         pm.locator(ParitySelectors.COMMENT_ANCHOR).first.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
-        pm.get_by_role("button", name=re.compile(r"Giải quyết|Resolve", re.I)).first.click()
+        resolve_btn = pm.locator('[data-testid="inline-resolve-btn"]').or_(
+            pm.locator("main").get_by_role("button", name=re.compile(r"^Giải quyết$|^Resolve$", re.I))
+        ).first
+        resolve_btn.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+        with pm.expect_response(
+            lambda r: "/comments/" in r.url and "/resolve" in r.url and r.request.method == "PATCH" and r.status == 200,
+            timeout=DEFAULT_TIMEOUT_MS,
+        ):
+            resolve_btn.click()
 
         pa.reload(wait_until="networkidle")
         comments = assert_status(ctx.api_client("admin").get(f"/api/v1/pages/{doc['id']}/comments"), 200).json_data["items"]
@@ -316,12 +329,17 @@ def np_t3_05_rich_blocks_markdown_roundtrip_and_version_restore(ctx: E2EContext)
         ).first.click()
         drawer = page.locator(ParitySelectors.VERSION_DRAWER).first
         drawer.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
-        drawer.get_by_text("Rich V1", exact=False).first.click()
+        v1_item = drawer.locator(f'[data-testid="version-history-item"][data-version-number="{v1["versionNumber"]}"]').first
+        v1_item.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+        v1_item.click()
+        drawer.get_by_role("button", name=re.compile(r"Khôi phục phiên bản này|Khôi phục|Restore", re.I)).first.click()
+        confirm_box = drawer.locator('[data-testid="version-restore-confirm"]')
+        confirm_box.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
         with page.expect_response(
             lambda r: f"/api/v1/pages/{doc['id']}/versions/{v1['id']}/restore" in r.url and r.status == 200,
             timeout=DEFAULT_TIMEOUT_MS,
         ):
-            drawer.get_by_role("button", name=re.compile(r"Khôi phục|Restore", re.I)).first.click()
+            confirm_box.get_by_role("button", name=re.compile(r"Xác nhận khôi phục", re.I)).click()
 
         page.reload(wait_until="networkidle")
         assert page.locator(ParitySelectors.TOGGLE_NODE).count() >= 1
@@ -443,7 +461,7 @@ def np_t3_07_filter_groupby_timeline_drag_and_bulk_actions(ctx: E2EContext) -> N
         page.get_by_text("API", exact=False).first.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         page.get_by_text("UI", exact=False).first.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
 
-        page.get_by_role("tab", name=re.compile(r"Timeline|Dòng thời gian", re.I)).first.click()
+        ensure_timeline_tab(page)
         bar = page.locator(f'[data-testid="{ParitySelectors.TIMELINE_BAR_PREFIX}{t_hi["id"]}"]')
         bar.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         with page.expect_response(
@@ -476,7 +494,7 @@ def np_t3_08_calendar_drag_gallery_view_and_visible_props(ctx: E2EContext) -> No
     assert_status(
         admin.post(
             f"/api/v1/databases/{db_id}/views",
-            json_body={"name": "Gallery", "type": "gallery", "visiblePropertyKeys": ["priority", "dueDate", "points"]},
+            json_body={"name": "Gallery", "type": "gallery", "visiblePropertyKeys": ["priority", "due_date", "points"]},
         ),
         201,
     )
@@ -594,7 +612,10 @@ def np_t3_10_yjs_coediting_inline_comments_and_activity_log(ctx: E2EContext) -> 
         ):
             pa.get_by_role("button", name=re.compile(r"Gửi|Đăng|Post|Comment", re.I)).last.click()
 
-        act = assert_status(admin.get(f"/api/v1/pages/{doc['id']}/activity"), 200).json_data["items"]
+        act = extract_api_list(
+            assert_status(admin.get(f"/api/v1/pages/{doc['id']}/activity"), 200).json_data,
+            "activities",
+        )
         assert len(act) >= 1, "Activity Log did not record co-editing/comment events"
 
 
@@ -632,12 +653,18 @@ def np_t3_11_agent_push_yjs_reset_activity_and_inbox(ctx: E2EContext) -> None:
         )
         assert page.get_by_role("button", name=Selectors.PAGE_CONFLICT_RELOAD).count() == 0
 
-        act = assert_status(
-            admin.get(f"/api/v1/databases/{seed['database']['id']}/items/{task['id']}/activity"), 200
-        ).json_data["items"]
+        act = extract_api_list(
+            assert_status(
+                admin.get(f"/api/v1/databases/{seed['database']['id']}/items/{task['id']}/activity"), 200
+            ).json_data,
+            "activities",
+        )
         assert len(act) >= 1
 
-        notifs = assert_status(member.get("/api/v1/notifications"), 200).json_data.get("items", [])
+        notifs = extract_api_list(
+            assert_status(member.get("/api/v1/notifications"), 200).json_data,
+            "notifications",
+        )
         assert len(notifs) >= 1, f"Expected Inbox notification for assigned Member, got {notifs}"
     finally:
         bctx.close()
@@ -748,23 +775,32 @@ def np_t3_14_empty_starter_split_template_and_shared_properties(ctx: E2EContext)
         page.goto(f"{ctx.web_url}/pages/{blank['id']}", wait_until="networkidle")
         starter = page.locator(ParitySelectors.EMPTY_STARTER).first
         starter.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
-        starter.get_by_role("button", name=re.compile(r"mẫu|meeting|prd|ghi chú|template", re.I)).first.click()
-        gal_btn = page.locator('[role="dialog"]:visible').get_by_role("button", name=re.compile(r"áp dụng|dùng mẫu|apply", re.I)).first
-        if gal_btn.count() > 0 and gal_btn.is_visible():
-            gal_btn.click()
+        tmpl_chip = starter.get_by_role("button", name=re.compile(r"meeting|họp|prd|đặc tả|ghi chú|sprint|tài liệu|retro", re.I)).first
+        if tmpl_chip.count() == 0:
+            tmpl_chip = starter.locator("button").nth(1)
+        with page.expect_response(
+            lambda r: f"/api/v1/pages/{blank['id']}" in r.url and r.request.method == "PATCH" and r.status == 200,
+            timeout=DEFAULT_TIMEOUT_MS,
+        ):
+            tmpl_chip.click()
         wait_for_page_saved(page)
-        assert not page.locator(ParitySelectors.EMPTY_STARTER).first.is_visible()
+        assert page.locator('[data-testid="empty-page-starter"]:visible').count() == 0
 
         # Navigate to Database -> Split Create template -> Side-Peek -> Full Page PropertiesList
         page.goto(f"{ctx.web_url}/databases/{db_id}", wait_until="networkidle")
-        chevron = page.get_by_role("button", name=re.compile(r"mẫu|template|tùy chọn tạo", re.I)).first
+        chevron = page.get_by_role("button", name=Selectors.CREATE_TASK_SPLIT_MENU, exact=True)
         chevron.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         chevron.click()
+        tmpl_menu = page.get_by_role("menu", name=Selectors.CREATE_TASK_SPLIT_MENU)
+        tmpl_item = tmpl_menu.locator('[role="menuitem"]').filter(has_not_text="Mở kho mẫu").first
+        tmpl_item.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         with page.expect_response(
-            lambda r: f"/api/v1/databases/{db_id}/items" in r.url and r.request.method == "POST" and r.status == 201,
+            lambda r: ("/api/v1/templates/" in r.url and "/apply" in r.url or f"/api/v1/databases/{db_id}/items" in r.url)
+            and r.request.method == "POST"
+            and r.status in (200, 201),
             timeout=DEFAULT_TIMEOUT_MS,
         ) as created_info:
-            page.locator('[role="menu"]:visible [role="menuitem"]').first.click()
+            tmpl_item.click()
         item = created_info.value.json()["item"]
         ctx.cleanup.track_item(db_id, item["id"], item.get("pageId"))
 

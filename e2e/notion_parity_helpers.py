@@ -69,9 +69,12 @@ __all__ = [
     "build_multipart_body",
     "build_query_path",
     "connect_ws_for_role",
+    "confirm_bulk_delete_if_modal",
     "drag_by_offset",
     "drag_locator_to_locator",
     "ensure_realtime_connected",
+    "ensure_timeline_tab",
+    "extract_api_list",
     "fetch_binary",
     "http_to_ws_url",
     "iso_date_offset",
@@ -88,6 +91,7 @@ __all__ = [
     "open_command_palette",
     "open_page_more_menu",
     "open_slash_menu_and_pick",
+    "pick_emoji_in_picker",
     "reset_browser_ui_prefs",
     "run_dual_viewport_parity",
     "select_editor_text",
@@ -149,7 +153,12 @@ class ParitySelectors:
     UNDO_BTN_RE = re.compile(r"hoàn tác|undo", re.I)
 
     # Phase 2: Block Editor
-    BUBBLE_TOOLBAR = '[role="toolbar"][aria-label="Thanh định dạng văn bản"], [role="toolbar"]:visible'
+    BUBBLE_TOOLBAR = (
+        '[data-testid="editor-bubble-menu"], '
+        '[role="toolbar"][aria-label="Thanh định dạng nổi"], '
+        '[role="toolbar"][aria-label="Thanh định dạng văn bản"], '
+        '[role="toolbar"]:visible'
+    )
     BLOCK_HANDLE_ADD = (
         '[data-testid="block-handle-add"], '
         'button[aria-label*="Thêm khối" i], '
@@ -170,10 +179,10 @@ class ParitySelectors:
         '[data-testid^="inline-database-"], '
         'section[aria-label*="Bảng công việc"]'
     )
-    EMPTY_STARTER = '[data-testid="empty-page-starter"], [aria-label*="gợi ý" i], [aria-label*="bắt đầu" i]'
+    EMPTY_STARTER = '[data-testid="empty-page-starter"]'
 
     # Phase 3: Database Views, Filter/Sort, Timeline, Calendar, Gallery, Search
-    VIEW_TABLIST = 'div[role="tablist"][aria-label="Chế độ xem bảng công việc"]'
+    VIEW_TABLIST = 'div[role="tablist"][aria-label="Chế độ xem"], div[role="tablist"][aria-label="Chế độ xem bảng công việc"]'
     TIMELINE_TODAY_MARKER = '[data-testid="timeline-today-marker"]'
     TIMELINE_BAR_PREFIX = "timeline-bar-"
     CALENDAR_CELL = '[data-date], [data-testid^="calendar-day-"]'
@@ -184,7 +193,12 @@ class ParitySelectors:
     COMMENT_SECTION = 'section[aria-label="Bình luận"]'
     INBOX_LINK_RE = re.compile(r"hộp thư đến|inbox", re.I)
     ACTIVITY_PANEL = '[data-testid="activity-log-panel"], section[aria-label*="Hoạt động" i], [aria-label*="Lịch sử hoạt động" i]'
-    VERSION_DRAWER = '[data-testid="version-history-drawer"], [role="dialog"][aria-label*="Lịch sử phiên bản" i], [role="dialog"][aria-label*="Version" i]'
+    VERSION_DRAWER = (
+        '[data-testid="page-version-history-drawer"], '
+        '[data-testid="version-history-drawer"], '
+        '[role="dialog"][aria-label*="Lịch sử phiên bản" i], '
+        '[role="dialog"][aria-label*="Version" i]'
+    )
 
 
 # ==============================================================================
@@ -402,12 +416,69 @@ def iso_datetime_offset(days: int) -> str:
 # ==============================================================================
 
 
+def extract_api_list(payload: Any, *keys: str) -> list[Any]:
+    """Extract a list from a JSON object using canonical API collection keys (e.g. notifications/activities/versions/items)."""
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for key in (*keys, "items"):
+            val = payload.get(key)
+            if isinstance(val, list):
+                return val
+    raise KeyError(f"None of collection keys {(*keys, 'items')!r} found as list in payload keys={list(payload.keys()) if isinstance(payload, dict) else type(payload)}")
+
+
+def pick_emoji_in_picker(page: Page, emoji_re: re.Pattern[str]) -> None:
+    """Click an emoji button inside EmojiIconPicker by its rendered emoji glyph (aria-label holds the Vietnamese name)."""
+    picker = page.locator('[role="dialog"]:visible').last
+    picker.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+    btn = picker.locator("button", has_text=emoji_re).first
+    if btn.count() == 0:
+        btn = page.locator("button", has_text=emoji_re).first
+    btn.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+    btn.click()
+
+
+def ensure_timeline_tab(page: Page) -> None:
+    """Switch to the Timeline view tab, creating it via '+ Timeline' when the database has only default views."""
+    tab = page.get_by_role("tab", name=re.compile(r"Timeline|Dòng thời gian", re.I)).first
+    if tab.count() > 0 and tab.is_visible():
+        tab.click()
+        return
+    add_tl = page.get_by_role("button", name="+ Timeline", exact=True)
+    add_tl.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+    with page.expect_response(
+        lambda r: "/views" in r.url and r.request.method == "POST" and r.status == 201,
+        timeout=DEFAULT_TIMEOUT_MS,
+    ):
+        add_tl.click()
+    tab.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+    if tab.get_attribute("aria-selected") != "true":
+        tab.click()
+
+
+def confirm_bulk_delete_if_modal(page: Page) -> None:
+    """Confirm the 'Xác nhận xóa hàng loạt' safety modal when triggered by Table bulk delete."""
+    confirm_dialog = page.get_by_role("dialog", name=re.compile(r"Xác nhận xóa hàng loạt", re.I))
+    confirm_dialog.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
+    confirm_dialog.get_by_role("button", name=re.compile(r"Xác nhận xóa", re.I)).click()
+
+
 def select_editor_text(page: Page, target_text: str, editor_selector: str = Selectors.PROSEMIRROR) -> None:
-    """Select an exact substring inside ProseMirror via DOM TreeWalker + Range and emit selection events."""
+    """Focus ProseMirror, select an exact substring via DOM TreeWalker + Range, and emit selection events."""
+    pm = page.locator(editor_selector).first
+    pm.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+    # Click/focus ProseMirror BEFORE setting DOM Range so TipTap's view.hasFocus() is true for BubbleMenu.
+    if not page.evaluate(
+        "(sel) => { const r = document.querySelector(sel); return Boolean(r && r.contains(document.activeElement)); }",
+        editor_selector,
+    ):
+        pm.click()
     found = page.evaluate(
         """({ selector, needle }) => {
             const root = document.querySelector(selector);
             if (!root) return false;
+            root.focus();
             const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
             let node = walker.nextNode();
             while (node) {
@@ -421,7 +492,6 @@ def select_editor_text(page: Page, target_text: str, editor_selector: str = Sele
                     if (!sel) return false;
                     sel.removeAllRanges();
                     sel.addRange(range);
-                    root.focus();
                     document.dispatchEvent(new Event("selectionchange"));
                     root.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
                     return true;
@@ -462,6 +532,8 @@ def drag_locator_to_locator(
     """Multi-step pointer drag from source locator center to target locator (with vertical ratio)."""
     source.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
     target.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+    source.scroll_into_view_if_needed()
+    target.scroll_into_view_if_needed()
     src_box = source.bounding_box()
     dst_box = target.bounding_box()
     assert src_box is not None and dst_box is not None, "Source or target bounding box unavailable for drag"

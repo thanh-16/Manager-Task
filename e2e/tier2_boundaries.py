@@ -18,6 +18,7 @@ from e2e_helpers import (
     WsHandshakeError,
     assert_page_version,
     assert_status,
+    fill_login_credentials,
     http_to_ws_url,
     open_page_actions_menu,
 )
@@ -41,8 +42,7 @@ def t2_01_01_invalid_login_credentials_ui_and_api(ctx: E2EContext) -> None:
         page = bctx.new_page()
         page.goto(f"{ctx.web_url}/login", wait_until="networkidle")
         with ctx.auditor.allow_http_statuses({401}, url_contains="/api/v1/auth/login"):
-            page.locator(Selectors.LOGIN_EMAIL_INPUT).fill(ADMIN_ACCOUNT.email)
-            page.locator(Selectors.LOGIN_PASSWORD_INPUT).fill("WrongPass!123")
+            fill_login_credentials(page, ADMIN_ACCOUNT.email, "WrongPass!123")
             page.get_by_role("button", name=Selectors.LOGIN_SUBMIT_BTN).click()
             page.locator('div[role="alert"]').wait_for(timeout=DEFAULT_TIMEOUT_MS)
         assert "/login" in page.url

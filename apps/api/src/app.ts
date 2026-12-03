@@ -1,5 +1,4 @@
-import { Hono } from 'hono';
-import { bodyLimit } from 'hono/body-limit';
+import { Hono, type MiddlewareHandler } from 'hono';
 import { cors } from 'hono/cors';
 import { AgentRateLimiter, type TrustedMcpDispatchContext } from './lib/agentRateLimit.js';
 import { problemResponse } from './lib/errors.js';
@@ -28,6 +27,120 @@ export interface AppMountOptions {
 
 const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
 const MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_FILE_BYTES + 64 * 1024; // 5 MiB + 64 KiB multipart framing headroom
+// Bounded drain cap & timeout before returning early 413 + Connection: close.
+// Draining unread bytes in O(1) RAM prevents Windows/POSIX TCP RST (ECONNRESET) when closing a socket with
+// unread loopback/LAN bytes still queued, while strictly bounding bytes & wall-clock time against DoS streams.
+const BODY_LIMIT_DRAIN_HEADROOM_BYTES = 4 * 1024 * 1024; // +4 MiB above limit
+const BODY_LIMIT_DRAIN_TIMEOUT_MS = 500;
+
+async function drainBodyReaderBounded(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  initialBytes: number,
+  maxDrainBytes: number,
+  timeoutMs: number
+): Promise<void> {
+  let drained = initialBytes;
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    void reader.cancel().catch(() => undefined);
+  }, timeoutMs);
+  timer.unref?.();
+  try {
+    while (!timedOut) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      drained += value.byteLength;
+      if (drained > maxDrainBytes) {
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+    }
+  } catch {
+    // Client aborted or stream errored during drain; proceed with 413 response
+  } finally {
+    clearTimeout(timer);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if already released
+    }
+  }
+}
+
+function createBodyLimitGuard(opts: {
+  maxSize: number;
+  detail: string;
+}): MiddlewareHandler<AppEnv> {
+  const { maxSize, detail } = opts;
+  const maxDrainBytes = maxSize + BODY_LIMIT_DRAIN_HEADROOM_BYTES;
+
+  const rejectTooLarge = (c: Parameters<MiddlewareHandler<AppEnv>>[0]) => {
+    c.header('Connection', 'close');
+    return problemResponse(c, {
+      status: 413,
+      title: 'Payload Too Large',
+      detail,
+      errorCode: 'PAYLOAD_TOO_LARGE'
+    });
+  };
+
+  return async (c, next) => {
+    const rawBody = c.req.raw.body;
+    if (!rawBody) return next();
+
+    const hasTransferEncoding = c.req.raw.headers.has('transfer-encoding');
+    const contentLengthHeader = c.req.raw.headers.get('content-length');
+    if (contentLengthHeader !== null && !hasTransferEncoding) {
+      const contentLength = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(contentLength) && contentLength >= 0) {
+        if (contentLength > maxSize) {
+          if (contentLength <= maxDrainBytes && !rawBody.locked) {
+            await drainBodyReaderBounded(rawBody.getReader(), 0, maxDrainBytes, BODY_LIMIT_DRAIN_TIMEOUT_MS);
+          }
+          return rejectTooLarge(c);
+        }
+        return next();
+      }
+    }
+
+    let size = 0;
+    let buffer = new Uint8Array(0);
+    const rawReader = rawBody.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await rawReader.read();
+        if (done) break;
+        const offset = size;
+        size += value.byteLength;
+        if (size > maxSize) {
+          buffer = new Uint8Array(0);
+          if (size <= maxDrainBytes) {
+            await drainBodyReaderBounded(rawReader, size, maxDrainBytes, BODY_LIMIT_DRAIN_TIMEOUT_MS);
+          } else {
+            await rawReader.cancel().catch(() => undefined);
+          }
+          return rejectTooLarge(c);
+        }
+        if (size > buffer.length) {
+          const grown = new Uint8Array(Math.min(maxSize, Math.max(size, buffer.length * 2)));
+          grown.set(buffer.subarray(0, offset));
+          buffer = grown;
+        }
+        buffer.set(value, offset);
+      }
+    } finally {
+      try {
+        rawReader.releaseLock();
+      } catch {
+        // Ignore if already released by drainBodyReaderBounded
+      }
+    }
+
+    c.req.raw = new Request(c.req.raw, { body: buffer.subarray(0, size) });
+    return next();
+  };
+}
 
 export function createApp(deps: AppDeps, options?: AppMountOptions): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
@@ -64,30 +177,14 @@ export function createApp(deps: AppDeps, options?: AppMountOptions): Hono<AppEnv
 
   app.use('*', requestContextMiddleware(deps.logger, { cookieSecure: deps.config.cookieSecure }));
 
-  const defaultBodyLimit = bodyLimit({
+  const defaultBodyLimit = createBodyLimitGuard({
     maxSize: MAX_REQUEST_BODY_BYTES,
-    onError: (c) => {
-      c.header('Connection', 'close');
-      return problemResponse(c, {
-        status: 413,
-        title: 'Payload Too Large',
-        detail: 'Request body exceeds the 2 MiB maximum size limit.',
-        errorCode: 'PAYLOAD_TOO_LARGE'
-      });
-    }
+    detail: 'Request body exceeds the 2 MiB maximum size limit.'
   });
 
-  const uploadBodyLimit = bodyLimit({
+  const uploadBodyLimit = createBodyLimitGuard({
     maxSize: MAX_UPLOAD_REQUEST_BYTES,
-    onError: (c) => {
-      c.header('Connection', 'close');
-      return problemResponse(c, {
-        status: 413,
-        title: 'Payload Too Large',
-        detail: 'Upload exceeds the 5 MiB maximum file size limit.',
-        errorCode: 'PAYLOAD_TOO_LARGE'
-      });
-    }
+    detail: 'Upload exceeds the 5 MiB maximum file size limit.'
   });
 
   // Request body size guard: 5 MiB (+64 KiB multipart framing) ONLY on POST /api/v1/uploads; 2 MiB everywhere else

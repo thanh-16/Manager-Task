@@ -801,13 +801,33 @@ def assert_touch_target_size(locator: Locator, label: str, min_px: int = MOBILE_
     )
 
 
+def advance_login_to_password_step(page: Page, email: str) -> None:
+    """Notion 2-step login Step 1: fill #login-email, click "Tiếp tục", await the Step 2 password form."""
+    email_input = page.locator(Selectors.LOGIN_EMAIL_INPUT)
+    email_input.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+    email_input.fill(email)
+    page.get_by_role("button", name=Selectors.LOGIN_CONTINUE_BTN, exact=True).click()
+    page.locator(Selectors.LOGIN_PASSWORD_INPUT).wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+    readonly_email = page.locator(Selectors.LOGIN_EMAIL_INPUT)
+    assert readonly_email.input_value() == email.strip(), (
+        f"Login Step 2 must carry Step 1 email {email!r}, got {readonly_email.input_value()!r}"
+    )
+
+
+def fill_login_credentials(page: Page, email: str, password: str) -> None:
+    """Complete Notion 2-step login Steps 1-2 up to (but excluding) the final submit click."""
+    advance_login_to_password_step(page, email)
+    page.locator(Selectors.LOGIN_PASSWORD_INPUT).fill(password)
+
+
 def login_via_ui(page: Page, account: SeedAccount, web_url: str, use_quick_fill: bool = False) -> None:
     page.goto(f"{web_url}/login", wait_until="networkidle")
     if use_quick_fill:
+        # DEV quick-fill pre-populates credentials and jumps straight to Step 2 (password form)
         page.get_by_role("button", name=account.quick_fill_label, exact=True).click()
+        page.locator(Selectors.LOGIN_PASSWORD_INPUT).wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
     else:
-        page.locator(Selectors.LOGIN_EMAIL_INPUT).fill(account.email)
-        page.locator(Selectors.LOGIN_PASSWORD_INPUT).fill(account.password)
+        fill_login_credentials(page, account.email, account.password)
     page.get_by_role("button", name=Selectors.LOGIN_SUBMIT_BTN).click()
     page.wait_for_url(lambda u: "/login" not in u, timeout=DEFAULT_TIMEOUT_MS)
     page.wait_for_selector("text=Bảng công việc", timeout=DEFAULT_TIMEOUT_MS)

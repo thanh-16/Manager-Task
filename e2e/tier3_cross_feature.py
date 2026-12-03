@@ -14,6 +14,7 @@ from e2e_helpers import (
     WsClient,
     assert_page_version,
     assert_status,
+    fill_login_credentials,
     http_to_ws_url,
     select_property_option,
     trash_row_for_title,
@@ -419,8 +420,7 @@ def t3_14_logout_clears_zustand_store_for_next_user(ctx: E2EContext) -> None:
     try:
         page = bctx.new_page()
         page.goto(f"{ctx.web_url}/login", wait_until="networkidle")
-        page.locator(Selectors.LOGIN_EMAIL_INPUT).fill(email1)
-        page.locator(Selectors.LOGIN_PASSWORD_INPUT).fill(pass1)
+        fill_login_credentials(page, email1, pass1)
         page.get_by_role("button", name=Selectors.LOGIN_SUBMIT_BTN).click()
         page.wait_for_selector("text=Bảng công việc", timeout=DEFAULT_TIMEOUT_MS)
 
@@ -430,8 +430,7 @@ def t3_14_logout_clears_zustand_store_for_next_user(ctx: E2EContext) -> None:
         visible_sidebar(page).get_by_label(Selectors.LOGOUT_BTN).click()
         page.wait_for_url("**/login", timeout=DEFAULT_TIMEOUT_MS)
 
-        page.locator(Selectors.LOGIN_EMAIL_INPUT).fill(email2)
-        page.locator(Selectors.LOGIN_PASSWORD_INPUT).fill(pass2)
+        fill_login_credentials(page, email2, pass2)
         page.get_by_role("button", name=Selectors.LOGIN_SUBMIT_BTN).click()
         page.wait_for_selector("text=Bảng công việc", timeout=DEFAULT_TIMEOUT_MS)
         assert visible_sidebar(page).get_by_role("button", name=priv["name"]).count() == 0

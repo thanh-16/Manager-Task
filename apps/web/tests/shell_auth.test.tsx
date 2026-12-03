@@ -334,6 +334,7 @@ describe('2. LoginPage Hardening', () => {
     );
 
     fireEvent.change(screen.getByLabelText('Email nội bộ'), { target: { value: 'member@teamdesk.local' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Tiếp tục' }));
     fireEvent.change(screen.getByLabelText('Mật khẩu'), { target: { value: 'WrongPass123' } });
     fireEvent.submit(screen.getByRole('button', { name: /Đăng nhập vào Workspace/i }).closest('form')!);
 

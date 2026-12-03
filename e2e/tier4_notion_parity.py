@@ -25,6 +25,8 @@ from notion_parity_helpers import (
     drag_by_offset,
     drag_locator_to_locator,
     ensure_realtime_connected,
+    ensure_timeline_tab,
+    extract_api_list,
     iso_datetime_offset,
     make_minimal_png,
     make_paragraph_doc,
@@ -32,6 +34,7 @@ from notion_parity_helpers import (
     open_command_palette,
     open_page_more_menu,
     open_slash_menu_and_pick,
+    pick_emoji_in_picker,
     run_dual_viewport_parity,
     select_editor_text,
     set_theme_mode_via_ui,
@@ -68,19 +71,23 @@ def np_t4_s1_product_spec_and_rich_notion_wiki_authoring(ctx: E2EContext) -> Non
         page.goto(f"{ctx.web_url}/pages/{prd['id']}", wait_until="networkidle")
         set_theme_mode_via_ui(page, "dark")
 
-        # Empty-Page Starter -> seed template
+        # Empty-Page Starter -> seed quick template directly (avoid opening Template Gallery modal)
         starter = page.locator(ParitySelectors.EMPTY_STARTER).first
         if starter.count() > 0 and starter.is_visible():
-            starter.get_by_role("button", name=re.compile(r"mẫu|prd|meeting|ghi chú|template", re.I)).first.click()
-            gal_btn = page.locator('[role="dialog"]:visible').get_by_role("button", name=re.compile(r"áp dụng|dùng mẫu|apply", re.I)).first
-            if gal_btn.count() > 0 and gal_btn.is_visible():
-                gal_btn.click()
+            tmpl_chip = starter.get_by_role("button", name=re.compile(r"meeting|họp|prd|đặc tả|ghi chú|sprint|tài liệu|retro", re.I)).first
+            if tmpl_chip.count() == 0:
+                tmpl_chip = starter.locator("button").nth(1)
+            with page.expect_response(
+                lambda r: f"/api/v1/pages/{prd['id']}" in r.url and r.request.method == "PATCH" and r.status == 200,
+                timeout=DEFAULT_TIMEOUT_MS,
+            ):
+                tmpl_chip.click()
 
         # Icon + Cover + Full width + Serif in Page ••• menu
         title_inp = page.get_by_label(Selectors.PAGE_TITLE_INPUT)
         title_inp.hover()
         page.get_by_role("button", name=re.compile(r"thêm biểu tượng|đổi biểu tượng|icon", re.I)).first.click()
-        page.get_by_role("button", name=re.compile(r"🚀|🔥")).first.click()
+        pick_emoji_in_picker(page, re.compile(r"🚀|🔥"))
         title_inp.hover()
         page.get_by_role("button", name=re.compile(r"thêm ảnh bìa|add cover", re.I)).first.click()
 
@@ -162,8 +169,16 @@ def np_t4_s1_product_spec_and_rich_notion_wiki_authoring(ctx: E2EContext) -> Non
         )
         assert_status(admin.post(f"/api/v1/pages/{prd['id']}/versions/{v1['id']}/restore"), 200)
 
-        versions = assert_status(admin.get(f"/api/v1/pages/{prd['id']}/versions"), 200).json_data["items"]
-        assert any(v.get("reason") == "pre_restore" or v.get("trigger") == "pre_restore" for v in versions)
+        versions = extract_api_list(
+            assert_status(admin.get(f"/api/v1/pages/{prd['id']}/versions"), 200).json_data,
+            "versions",
+        )
+        assert any(
+            v.get("snapshotReason") == "pre_restore"
+            or v.get("reason") == "pre_restore"
+            or v.get("trigger") == "pre_restore"
+            for v in versions
+        )
 
         page.reload(wait_until="networkidle")
         body = page.locator(Selectors.PROSEMIRROR).first.inner_text()
@@ -245,7 +260,7 @@ def np_t4_s2_sprint_planning_and_direct_manipulation_delivery(ctx: E2EContext) -
         assert set(bulk["updatedIds"]) == {t1["id"], t2["id"]} and bulk["skippedLockedIds"] == [t3["id"]]
 
         # Timeline drag t1 +2 days
-        page.get_by_role("tab", name=re.compile(r"Timeline|Dòng thời gian", re.I)).first.click()
+        ensure_timeline_tab(page)
         bar1 = page.locator(f'[data-testid="{ParitySelectors.TIMELINE_BAR_PREFIX}{t1["id"]}"]')
         bar1.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         with page.expect_response(
@@ -322,8 +337,19 @@ def np_t4_s3_multi_user_live_editorial_review(ctx: E2EContext) -> None:
         # Admin checks /inbox, clicks through, resolves, and verifies Activity Log
         pa.goto(f"{ctx.web_url}/inbox", wait_until="networkidle")
         pa.goto(f"{ctx.web_url}/pages/{doc['id']}", wait_until="networkidle")
-        pa.get_by_role("button", name=re.compile(r"Giải quyết|Resolve", re.I)).first.click()
-        act = assert_status(admin.get(f"/api/v1/pages/{doc['id']}/activity"), 200).json_data["items"]
+        resolve_btn = pa.locator('[data-testid="inline-resolve-btn"]').or_(
+            pa.locator("main").get_by_role("button", name=re.compile(r"^Giải quyết$|^Resolve$", re.I))
+        ).first
+        resolve_btn.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+        with pa.expect_response(
+            lambda r: "/comments/" in r.url and "/resolve" in r.url and r.request.method == "PATCH" and r.status == 200,
+            timeout=DEFAULT_TIMEOUT_MS,
+        ):
+            resolve_btn.click()
+        act = extract_api_list(
+            assert_status(admin.get(f"/api/v1/pages/{doc['id']}/activity"), 200).json_data,
+            "activities",
+        )
         assert len(act) >= 1
 
 
@@ -761,6 +787,7 @@ def np_t4_r08_timeline_calendar_and_gallery_views(ctx: E2EContext) -> None:
     """R08 (F30, F31): Dual-viewport audit of Timeline, Calendar, and Gallery Views (internal scroll, 1-col mobile stack)."""
     admin = ctx.api_client("admin")
     db_id = ctx.create_ephemeral_database("R08ViewsDB")["database"]["id"]
+    assert_status(admin.post(f"/api/v1/databases/{db_id}/views", json_body={"name": "Timeline", "type": "timeline"}), 201)
     assert_status(admin.post(f"/api/v1/databases/{db_id}/views", json_body={"name": "Lịch", "type": "calendar"}), 201)
     assert_status(admin.post(f"/api/v1/databases/{db_id}/views", json_body={"name": "Gallery", "type": "gallery"}), 201)
     t = ctx.create_ephemeral_task("R08ScheduledTask", database_id=db_id)

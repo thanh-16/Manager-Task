@@ -1201,12 +1201,17 @@ export class YjsRoomManager {
     }
 
     for (const sub of room.subscribers.values()) {
+      // CLOSING counts as still attached: the peer's close frame has been received/echoed but the server-side
+      // 'close' event (cleanupClient -> detachSocket, which opens the detached grace window) only fires once the
+      // TCP socket is fully torn down. Without this, a gracefully departing editor falls into a gap where it is
+      // neither live nor in grace. Revocation paths (token revoke, demotion, eviction, lock, reset) detach or
+      // invalidate the subscriber synchronously, so a CLOSING socket never retains revoked rights.
       if (
         sub.userId === userId &&
         sub.workspaceId === workspaceId &&
         sub.syncedEpoch === room.epoch &&
         sub.role !== 'viewer' &&
-        sub.ws.readyState === WebSocket.OPEN
+        (sub.ws.readyState === WebSocket.OPEN || sub.ws.readyState === WebSocket.CLOSING)
       ) {
         return true;
       }

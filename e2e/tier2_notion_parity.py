@@ -26,9 +26,12 @@ from notion_parity_helpers import (
     assert_touch_target_size,
     build_multipart_body,
     connect_ws_for_role,
+    confirm_bulk_delete_if_modal,
     drag_by_offset,
     drag_locator_to_locator,
     ensure_realtime_connected,
+    ensure_timeline_tab,
+    extract_api_list,
     fetch_binary,
     iso_date_offset,
     iso_datetime_offset,
@@ -41,6 +44,7 @@ from notion_parity_helpers import (
     open_command_palette,
     open_page_more_menu,
     open_slash_menu_and_pick,
+    pick_emoji_in_picker,
     select_editor_text,
     set_theme_mode_via_ui,
     track_favorite,
@@ -278,11 +282,13 @@ def np_t2_p1_05_dark_mode_fallback_and_dual_viewport_overflow(ctx: E2EContext) -
     for label, vp in (("desktop", DESKTOP_VIEWPORT), ("mobile", MOBILE_VIEWPORT)):
         bctx = ctx.new_browser_context(role="admin", viewport=vp)
         try:
-            # Seed corrupted localStorage ONCE so subsequent Dark Mode toggle persists across page.goto()
+            # Seed corrupted localStorage ONCE on http(s) origin (skip about:blank opaque origin)
             bctx.add_init_script(
-                "if (!window.sessionStorage.getItem('__e2e_bad_theme_seeded')) {"
-                "  window.sessionStorage.setItem('__e2e_bad_theme_seeded', '1');"
-                "  window.localStorage.setItem('teamdesk-theme', 'neon-rainbow');"
+                "if (window.location.origin !== 'null' && window.location.protocol.startsWith('http')) {"
+                "  if (!window.sessionStorage.getItem('__e2e_bad_theme_seeded')) {"
+                "    window.sessionStorage.setItem('__e2e_bad_theme_seeded', '1');"
+                "    window.localStorage.setItem('teamdesk-theme', 'neon-rainbow');"
+                "  }"
                 "}"
             )
             page = bctx.new_page()
@@ -454,10 +460,12 @@ def np_t2_p1_09_icon_picker_autosave_queue_zero_409(ctx: E2EContext) -> None:
 
         # Immediately pick icon before debounce completes (ScopedAuditor will FAIL on any 409!)
         page.get_by_label(Selectors.PAGE_TITLE_INPUT).hover()
-        add_icon = page.get_by_role("button", name=re.compile(r"thêm biểu tượng|đổi biểu tượng|icon", re.I)).first
+        add_icon = page.locator("main").get_by_role(
+            "button", name=re.compile(r"đổi biểu tượng trang|thêm biểu tượng", re.I)
+        ).first
         add_icon.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         add_icon.click()
-        page.get_by_role("button", name=re.compile(r"⭐|🚀|🔥")).first.click()
+        pick_emoji_in_picker(page, re.compile(r"⭐|🚀|🔥"))
 
         wait_for_page_saved(page)
         page.reload(wait_until="networkidle")
@@ -806,7 +814,7 @@ def np_t2_p2_04_bubble_menu_boundaries(ctx: E2EContext) -> None:
         pm = page.locator(Selectors.PROSEMIRROR).first
         pm.click()
         # Collapsed cursor -> BubbleMenu hidden
-        assert page.locator('[role="toolbar"][aria-label="Thanh định dạng văn bản"]:visible').count() == 0
+        assert page.locator('[data-testid="editor-bubble-menu"]:visible, [role="toolbar"][aria-label="Thanh định dạng văn bản"]:visible').count() == 0
 
         # Unsafe link schemes blocked inside BubbleMenu link popover
         select_editor_text(page, "SelectSafeText")
@@ -822,8 +830,9 @@ def np_t2_p2_04_bubble_menu_boundaries(ctx: E2EContext) -> None:
 
         # Locked page suppresses BubbleMenu even when text is selected
         page.goto(f"{ctx.web_url}/pages/{locked['id']}", wait_until="networkidle")
+        ensure_realtime_connected(page)
         select_editor_text(page, "LockedText")
-        assert page.locator('[role="toolbar"][aria-label="Thanh định dạng văn bản"]:visible').count() == 0
+        assert page.locator('[data-testid="editor-bubble-menu"]:visible, [role="toolbar"][aria-label="Thanh định dạng văn bản"]:visible').count() == 0
     finally:
         bctx.close()
 
@@ -831,8 +840,9 @@ def np_t2_p2_04_bubble_menu_boundaries(ctx: E2EContext) -> None:
     try:
         vp = vctx.new_page()
         vp.goto(f"{ctx.web_url}/pages/{doc['id']}", wait_until="networkidle")
+        ensure_realtime_connected(vp)
         select_editor_text(vp, "SelectSafeText")
-        assert vp.locator('[role="toolbar"][aria-label="Thanh định dạng văn bản"]:visible').count() == 0
+        assert vp.locator('[data-testid="editor-bubble-menu"]:visible, [role="toolbar"][aria-label="Thanh định dạng văn bản"]:visible').count() == 0
     finally:
         vctx.close()
 
@@ -1441,12 +1451,13 @@ def np_t2_p3_05_unsaved_view_revert_and_last_view_guard(ctx: E2EContext) -> None
                 patch_fired = True
 
         page.on("request", _on_req)
-        page.get_by_role("button", name=re.compile(r"Thuộc tính|Properties", re.I)).first.click()
-        pop = page.locator('[role="dialog"]:visible, [role="menu"]:visible').first
+        page.locator('[data-testid="toolbar-properties-btn"]').click()
+        pop = page.locator('[data-testid="properties-visibility-popover"]')
         pop.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
-        toggle = pop.locator('button, [role="switch"], input[type="checkbox"]').first
+        toggle = pop.locator('[role="switch"]').first
         toggle.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         toggle.click()
+        page.keyboard.press("Escape")
 
         revert_btn = page.get_by_role("button", name=re.compile(r"Hoàn tác|Revert|Hủy thay đổi", re.I)).first
         revert_btn.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
@@ -1558,8 +1569,8 @@ def np_t2_p3_09_groupby_excludes_non_groupable_and_zero_empty(ctx: E2EContext) -
     try:
         page = bctx.new_page()
         page.goto(f"{ctx.web_url}/databases/{db_id}", wait_until="networkidle")
-        page.get_by_role("button", name=re.compile(r"Nhóm|Group", re.I)).first.click()
-        pop = page.locator('[role="dialog"]:visible, [role="menu"]:visible').first
+        page.locator('[data-testid="toolbar-group-btn"]').click()
+        pop = page.locator('[data-testid="group-by-popover"]')
         pop.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
         pop_text = pop.inner_text()
         assert "LongMemo" not in pop_text and "BudgetNum" not in pop_text, (
@@ -1589,17 +1600,18 @@ def np_t2_p3_10_table_bulk_locked_feedback_viewer_and_empty_calc(ctx: E2EContext
             ft = tfoot.inner_text()
             assert "NaN" not in ft and "Infinity" not in ft, f"Invalid aggregate display: {ft!r}"
 
-        # Select both rows and bulk delete -> unlocked deleted, locked remains
+        # Select both rows and bulk delete -> confirm safety modal -> unlocked deleted, locked remains
         page.locator('thead input[type="checkbox"]').first.check()
-        bulk_bar = page.locator('[data-testid="table-bulk-bar"], [role="region"][aria-label*="hàng loạt" i], [role="toolbar"]').filter(
+        bulk_bar = page.locator('[data-testid="table-batch-bar"], [data-testid="table-bulk-bar"], [role="region"][aria-label*="hàng loạt" i], [role="toolbar"]').filter(
             has_text=re.compile(r"2|đã chọn", re.I)
         ).first
         bulk_bar.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+        bulk_bar.get_by_role("button", name=re.compile(r"Xóa|Delete", re.I)).first.click()
         with page.expect_response(
             lambda r: f"/api/v1/databases/{db_id}/items/bulk-delete" in r.url and r.status == 200,
             timeout=DEFAULT_TIMEOUT_MS,
         ):
-            bulk_bar.get_by_role("button", name=re.compile(r"Xóa|Delete", re.I)).first.click()
+            confirm_bulk_delete_if_modal(page)
         rem = assert_status(admin.get(f"/api/v1/databases/{db_id}"), 200).json_data["items"]
         assert [it["id"] for it in rem] == [t_lock["id"]]
     finally:
@@ -1649,7 +1661,7 @@ def np_t2_p3_11_timeline_invalid_range_locked_and_viewer(ctx: E2EContext) -> Non
     try:
         page = bctx.new_page()
         page.goto(f"{ctx.web_url}/databases/{db_id}", wait_until="networkidle")
-        page.get_by_role("tab", name=re.compile(r"Timeline|Dòng thời gian", re.I)).first.click()
+        ensure_timeline_tab(page)
         bar = page.locator(f'[data-testid="{ParitySelectors.TIMELINE_BAR_PREFIX}{locked["id"]}"]')
         bar.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         drag_by_offset(page, bar, dx=96.0, dy=0.0, steps=10)
@@ -1947,7 +1959,7 @@ def np_t2_p4_04_notifications_cross_user_and_private_space_isolation(ctx: E2ECon
 
     # Trigger notification for Member
     ctx.create_ephemeral_task("CrossUserNotifTask", assignee_id=member_uid)
-    member_notifs = assert_status(member.get("/api/v1/notifications"), 200).json_data["items"]
+    member_notifs = extract_api_list(assert_status(member.get("/api/v1/notifications"), 200).json_data, "notifications")
     assert len(member_notifs) >= 1
     target_notif_id = member_notifs[0]["id"]
 
@@ -1995,14 +2007,14 @@ def np_t2_p4_05_notifications_due_soon_dedupe_and_self_suppression(ctx: E2EConte
     )
     for _ in range(3):
         assert_status(member.get("/api/v1/notifications"), 200)
-    notifs = assert_status(member.get("/api/v1/notifications"), 200).json_data["items"]
+    notifs = extract_api_list(assert_status(member.get("/api/v1/notifications"), 200).json_data, "notifications")
     due_matches = [n for n in notifs if n.get("type") == "due_soon" and n.get("targetId") in (due_t["id"], due_t["pageId"])]
     assert len(due_matches) <= 1, f"Duplicate due_soon notifications created: {due_matches}"
 
     # Self-assign creates zero notifications for Admin
-    before_admin = len(assert_status(admin.get("/api/v1/notifications"), 200).json_data["items"])
+    before_admin = len(extract_api_list(assert_status(admin.get("/api/v1/notifications"), 200).json_data, "notifications"))
     ctx.create_ephemeral_task("SelfAssignTask", assignee_id=admin_uid)
-    after_admin = len(assert_status(admin.get("/api/v1/notifications"), 200).json_data["items"])
+    after_admin = len(extract_api_list(assert_status(admin.get("/api/v1/notifications"), 200).json_data, "notifications"))
     assert after_admin == before_admin, "Self-assignment unexpectedly generated a notification"
 
 
@@ -2175,8 +2187,17 @@ def np_t2_p4_11_version_restore_pre_restore_safety_snapshot(ctx: E2EContext) -> 
     # Restore V1 -> should auto-create pre_restore snapshot capturing "Latest Unsnapshotted Work"
     assert_status(admin.post(f"/api/v1/pages/{doc['id']}/versions/{v1['id']}/restore"), 200)
 
-    versions = assert_status(admin.get(f"/api/v1/pages/{doc['id']}/versions"), 200).json_data.get("items", [])
-    pre_restore = next((v for v in versions if v.get("reason") == "pre_restore" or v.get("trigger") == "pre_restore"), None)
+    versions = extract_api_list(assert_status(admin.get(f"/api/v1/pages/{doc['id']}/versions"), 200).json_data, "versions")
+    pre_restore = next(
+        (
+            v
+            for v in versions
+            if v.get("snapshotReason") == "pre_restore"
+            or v.get("reason") == "pre_restore"
+            or v.get("trigger") == "pre_restore"
+        ),
+        None,
+    )
     assert pre_restore is not None, f"Missing automatic pre_restore snapshot after restore: {versions}"
 
     # Restoring the pre_restore snapshot recovers "Latest Unsnapshotted Work"

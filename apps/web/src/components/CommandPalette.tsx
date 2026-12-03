@@ -471,7 +471,7 @@ export function CommandPalette({
                     setSelectedKind(opt.value);
                     setSelectedIndex(0);
                   }}
-                  className={`inline-flex max-w-full items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition-colors ${
+                  className={`inline-flex min-h-[36px] max-w-full items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition-colors sm:min-h-0 ${
                     active
                       ? 'border-accent bg-accent-soft font-medium text-accent'
                       : 'border-line bg-bg text-muted hover:bg-surface-hover hover:text-ink'
@@ -490,7 +490,7 @@ export function CommandPalette({
                 setTitleOnly((prev) => !prev);
                 setSelectedIndex(0);
               }}
-              className={`inline-flex max-w-full items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition-colors ${
+              className={`inline-flex min-h-[36px] max-w-full items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition-colors sm:min-h-0 ${
                 titleOnly
                   ? 'border-accent bg-accent-soft font-medium text-accent'
                   : 'border-line bg-bg text-muted hover:bg-surface-hover hover:text-ink'
@@ -510,7 +510,7 @@ export function CommandPalette({
                   setTitleOnly(false);
                   setSelectedIndex(0);
                 }}
-                className="ml-auto inline-flex items-center gap-1 rounded-full border border-line bg-bg px-2 py-1 text-xs font-medium text-muted transition-colors hover:bg-surface-hover hover:text-ink"
+                className="ml-auto inline-flex min-h-[36px] items-center gap-1 rounded-full border border-line bg-bg px-2 py-1 text-xs font-medium text-muted transition-colors hover:bg-surface-hover hover:text-ink sm:min-h-0"
               >
                 <RotateCcw className="h-3 w-3 shrink-0" aria-hidden="true" />
                 <span>Đặt lại</span>
@@ -522,7 +522,7 @@ export function CommandPalette({
             <div
               role="group"
               aria-label="Lọc theo không gian"
-              className="flex max-h-20 min-w-0 flex-wrap items-center gap-1.5 overflow-y-auto"
+              className="flex max-h-24 min-w-0 flex-wrap items-center gap-1.5 overflow-y-auto sm:max-h-20"
             >
               <button
                 type="button"
@@ -532,7 +532,7 @@ export function CommandPalette({
                   setSelectedSpaceId(null);
                   setSelectedIndex(0);
                 }}
-                className={`inline-flex max-w-full items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition-colors ${
+                className={`inline-flex min-h-[36px] max-w-full items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition-colors sm:min-h-0 ${
                   effectiveSelectedSpaceId === null
                     ? 'border-accent bg-accent-soft font-medium text-accent'
                     : 'border-line bg-bg text-muted hover:bg-surface-hover hover:text-ink'
@@ -553,7 +553,7 @@ export function CommandPalette({
                       setSelectedSpaceId((prev) => (prev === sp.id ? null : sp.id));
                       setSelectedIndex(0);
                     }}
-                    className={`inline-flex max-w-full items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition-colors ${
+                    className={`inline-flex min-h-[36px] max-w-full items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition-colors sm:min-h-0 ${
                       active
                         ? 'border-accent bg-accent-soft font-medium text-accent'
                         : 'border-line bg-bg text-muted hover:bg-surface-hover hover:text-ink'

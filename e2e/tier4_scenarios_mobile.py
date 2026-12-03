@@ -19,6 +19,7 @@ from e2e_helpers import (
     E2EContext,
     TestCase,
     add_database_filter_rule,
+    advance_login_to_password_step,
     assert_no_horizontal_overflow,
     assert_status,
     assert_touch_target_size,
@@ -294,9 +295,20 @@ def t4_r01_responsive_login_page(ctx: E2EContext) -> None:
             page = bctx.new_page()
             page.goto(f"{ctx.web_url}/login", wait_until="networkidle")
             page.get_by_role("heading", name="TeamDesk").wait_for(timeout=DEFAULT_TIMEOUT_MS)
-            page.get_by_role("button", name=Selectors.LOGIN_SUBMIT_BTN).wait_for(timeout=DEFAULT_TIMEOUT_MS)
-            assert_no_horizontal_overflow(page, f"LoginPage {vp_name}")
+            # Step 1 (email only): "Tiếp tục" visible, no password field rendered yet
+            page.get_by_role("button", name=Selectors.LOGIN_CONTINUE_BTN, exact=True).wait_for(
+                timeout=DEFAULT_TIMEOUT_MS
+            )
+            assert page.locator(Selectors.LOGIN_PASSWORD_INPUT).count() == 0, (
+                f"LoginPage {vp_name} Step 1 must not render the password field"
+            )
+            assert_no_horizontal_overflow(page, f"LoginPage Step 1 {vp_name}")
             page.screenshot(path=str(ctx.screenshot_dir / f"r01_login_{vp_name}.png"))
+            # Step 2 (password): submit button reachable without overflow
+            advance_login_to_password_step(page, ADMIN_ACCOUNT.email)
+            page.get_by_role("button", name=Selectors.LOGIN_SUBMIT_BTN).wait_for(timeout=DEFAULT_TIMEOUT_MS)
+            assert_no_horizontal_overflow(page, f"LoginPage Step 2 {vp_name}")
+            page.screenshot(path=str(ctx.screenshot_dir / f"r01_login_step2_{vp_name}.png"))
         finally:
             bctx.close()
 

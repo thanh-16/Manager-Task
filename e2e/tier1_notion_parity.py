@@ -22,9 +22,12 @@ from notion_parity_helpers import (
     assert_status,
     assert_touch_target_size,
     connect_ws_for_role,
+    confirm_bulk_delete_if_modal,
     drag_by_offset,
     drag_locator_to_locator,
     ensure_realtime_connected,
+    ensure_timeline_tab,
+    extract_api_list,
     fetch_binary,
     iso_date_offset,
     iso_datetime_offset,
@@ -36,6 +39,7 @@ from notion_parity_helpers import (
     open_command_palette,
     open_page_more_menu,
     open_slash_menu_and_pick,
+    pick_emoji_in_picker,
     select_editor_text,
     select_option_matching,
     set_theme_mode_via_ui,
@@ -48,7 +52,7 @@ from notion_parity_helpers import (
     visible_sidebar,
     wait_for_page_saved,
 )
-from e2e_helpers import E2EContext
+from e2e_helpers import E2EContext, select_property_option
 
 
 # ==============================================================================
@@ -156,12 +160,14 @@ def np_t1_p1_02_teamspaces_tree(ctx: E2EContext) -> None:
             state="visible", timeout=DEFAULT_TIMEOUT_MS
         )
 
-        # Collapse SpaceB -> child link hides
-        space_b_btn.click()
+        # Collapse SpaceB via its chevron toggle -> child link hides
+        space_b_toggle = sb.locator(f'button[data-space-toggle="{space_b["id"]}"]').first
+        space_b_toggle.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+        space_b_toggle.click()
         page_b_link.wait_for(state="hidden", timeout=SHORT_TIMEOUT_MS)
 
         # Re-expand and navigate to PageInSpaceB
-        space_b_btn.click()
+        space_b_toggle.click()
         page_b_link.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         page_b_link.click()
         page.wait_for_url(f"**/pages/{page_b['id']}", timeout=DEFAULT_TIMEOUT_MS)
@@ -307,13 +313,11 @@ def np_t1_p1_05_inline_rename_popover(ctx: E2EContext) -> None:
         dbox = dialog.bounding_box()
         assert dbox is not None and dbox["width"] < 460, f"Expected compact inline popover, got box {dbox}"
 
-        # Optionally click an icon trigger inside popover if offered
+        # Click the icon trigger inside popover and pick an emoji (EmojiIconPicker closes on select)
         icon_btn = dialog.get_by_role("button", name=re.compile(r"biểu tượng|icon|emoji", re.I)).first
         if icon_btn.count() > 0 and icon_btn.is_visible():
             icon_btn.click()
-            emoji_opt = page.get_by_role("button", name=re.compile(r"🎯|🚀")).first
-            if emoji_opt.count() > 0 and emoji_opt.is_visible():
-                emoji_opt.click()
+            pick_emoji_in_picker(page, re.compile(r"🎯|🚀|🔥"))
 
         title_inp = dialog.get_by_placeholder(ParitySelectors.RENAME_INPUT_PH)
         title_inp.fill(new_title)
@@ -453,14 +457,16 @@ def np_t1_p1_08_page_header_emoji_and_cover(ctx: E2EContext) -> None:
         title_box = page.get_by_label(Selectors.PAGE_TITLE_INPUT)
         title_box.hover()
 
-        add_icon_btn = page.get_by_role("button", name=re.compile(r"thêm biểu tượng|đổi biểu tượng|icon", re.I)).first
+        add_icon_btn = page.locator("main").get_by_role(
+            "button", name=re.compile(r"đổi biểu tượng trang|thêm biểu tượng", re.I)
+        ).first
         add_icon_btn.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         add_icon_btn.click()
         with page.expect_response(
             lambda r: f"/api/v1/pages/{doc['id']}" in r.url and r.request.method == "PATCH" and r.status == 200,
             timeout=DEFAULT_TIMEOUT_MS,
         ):
-            page.get_by_role("button", name=re.compile(r"🔥|🚀|📌")).first.click()
+            pick_emoji_in_picker(page, re.compile(r"🔥|🚀|📌"))
 
         # Add cover banner
         title_box.hover()
@@ -519,16 +525,21 @@ def np_t1_p1_09_title_flow_and_page_menu(ctx: E2EContext) -> None:
         title_input = page.get_by_label(Selectors.PAGE_TITLE_INPUT)
         title_input.click()
         page.keyboard.press("Enter")
-        assert page.evaluate("() => Boolean(document.activeElement && document.activeElement.closest('.ProseMirror'))"), (
-            "Pressing Enter in page title did not focus BlockEditor"
+        page.wait_for_function(
+            "() => Boolean(document.activeElement && document.activeElement.closest('.ProseMirror'))",
+            timeout=SHORT_TIMEOUT_MS,
         )
         page.keyboard.type("AfterEnter ")
 
         title_input.click()
-        page.keyboard.press("End")
+        # Move caret explicitly to end of textarea so multiline ArrowDown transitions to BlockEditor
+        title_input.evaluate(
+            "(el) => { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }"
+        )
         page.keyboard.press("ArrowDown")
-        assert page.evaluate("() => Boolean(document.activeElement && document.activeElement.closest('.ProseMirror'))"), (
-            "Pressing ArrowDown in page title did not focus BlockEditor"
+        page.wait_for_function(
+            "() => Boolean(document.activeElement && document.activeElement.closest('.ProseMirror'))",
+            timeout=SHORT_TIMEOUT_MS,
         )
 
         # Measure canvas width before Full Width toggle
@@ -617,37 +628,29 @@ def np_t1_p1_10_shared_properties_list(ctx: E2EContext) -> None:
         drawer.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
 
         # Update Status via custom popover trigger (not native bordered <select>)
-        status_row = drawer.get_by_role("button", name=re.compile(r"Trạng thái|Todo", re.I)).first
-        status_row.click()
         with page.expect_response(
             lambda r: f"/api/v1/databases/{db['id']}/items/{task['id']}" in r.url
             and r.request.method == "PATCH"
             and r.status == 200,
             timeout=DEFAULT_TIMEOUT_MS,
         ):
-            page.get_by_role("option", name=re.compile(r"In Progress", re.I)).or_(
-                page.get_by_role("menuitem", name=re.compile(r"In Progress", re.I))
-            ).or_(page.get_by_role("button", name=re.compile(r"In Progress", re.I))).first.click()
+            select_property_option(drawer, "Trạng thái", "In Progress")
 
         # Update Priority via custom popover
-        prio_row = drawer.get_by_role("button", name=re.compile(r"Độ ưu tiên|Medium", re.I)).first
-        prio_row.click()
         with page.expect_response(
             lambda r: f"/api/v1/databases/{db['id']}/items/{task['id']}" in r.url
             and r.request.method == "PATCH"
             and r.status == 200,
             timeout=DEFAULT_TIMEOUT_MS,
         ):
-            page.get_by_role("option", name=re.compile(r"High", re.I)).or_(
-                page.get_by_role("menuitem", name=re.compile(r"High", re.I))
-            ).or_(page.get_by_role("button", name=re.compile(r"High", re.I))).first.click()
+            select_property_option(drawer, "Độ ưu tiên", "High")
 
         # Toggle Hide empty properties if available
         hide_btn = drawer.get_by_role("button", name=re.compile(r"ẩn thuộc tính trống|hide empty", re.I)).first
         if hide_btn.count() > 0 and hide_btn.is_visible():
             hide_btn.click()
             assert drawer.get_by_text("Notes", exact=True).count() == 0 or not drawer.get_by_text("Notes", exact=True).first.is_visible()
-            drawer.get_by_role("button", name=re.compile(r"hiện thuộc tính trống|show empty", re.I)).first.click()
+            drawer.get_by_role("button", name=re.compile(r"hiện.*thuộc tính trống|show empty", re.I)).first.click()
 
         # Open full page and verify shared PropertiesList reflects identical values
         drawer.get_by_role("link", name=Selectors.SIDE_PEEK_OPEN_FULL).click()
@@ -695,11 +698,14 @@ def np_t1_p1_11_flat_table_and_inline_creation(ctx: E2EContext) -> None:
                 page.get_by_role("menuitem", name=re.compile(r"Done", re.I))
             ).or_(page.get_by_role("button", name=re.compile(r"^Done$", re.I))).first.click()
 
-        # Click '+' add-column button in table header
+        # Click '+' add-column button in table header (avoid matching thead bulk-select checkbox)
         add_col_btn = page.locator("thead").get_by_role("button", name=re.compile(r"thêm thuộc tính|thêm cột|\+", re.I)).first
         add_col_btn.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         add_col_btn.click()
-        col_name_inp = page.locator('[role="dialog"] input, [role="menu"] input, thead input').first
+        props_dlg = page.get_by_role("dialog", name="Quản lý thuộc tính")
+        col_name_inp = props_dlg.locator('input:not([type="checkbox"])').or_(
+            page.locator('[role="dialog"] input:not([type="checkbox"]), [role="menu"] input:not([type="checkbox"])')
+        ).first
         col_name_inp.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
         col_name_inp.fill("Points")
         with page.expect_response(
@@ -708,18 +714,20 @@ def np_t1_p1_11_flat_table_and_inline_creation(ctx: E2EContext) -> None:
             and r.status == 201,
             timeout=DEFAULT_TIMEOUT_MS,
         ):
-            page.get_by_role("button", name=re.compile(r"tạo thuộc tính|thêm cột|lưu|tạo", re.I)).last.click()
+            props_dlg.get_by_role("button", name=re.compile(r"thêm thuộc tính|tạo thuộc tính|thêm cột|lưu|tạo", re.I)).last.click()
+        if props_dlg.is_visible():
+            page.keyboard.press("Escape")
         page.locator("thead").get_by_text("Points", exact=False).first.wait_for(
             state="visible", timeout=DEFAULT_TIMEOUT_MS
         )
 
-        # Click '+ Tạo mới' bottom row to create task inline
+        # Click '+ Tạo mới' bottom row to create task inline (exclude tbody bulk-select checkboxes)
         add_row_btn = page.locator("table, tbody, tfoot").get_by_role(
             "button", name=re.compile(r"tạo mới|thêm mới|mới", re.I)
         ).first
         add_row_btn.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         add_row_btn.click()
-        inline_inp = page.locator("tbody input:visible, tfoot input:visible").first
+        inline_inp = page.locator('tbody input:not([type="checkbox"]):visible, tfoot input:not([type="checkbox"]):visible').first
         inline_inp.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
         inline_inp.fill(inline_title)
         with page.expect_response(
@@ -818,6 +826,11 @@ def np_t1_p1_13_non_blocking_side_peek_and_split_create(ctx: E2EContext) -> None
         # Directly click TaskBeta behind Side-Peek without closing first (non-blocking desktop)
         page.locator(f'[data-testid="kanban-card-{beta["id"]}"]').click()
         page.wait_for_url(f"**item={beta['id']}**", timeout=DEFAULT_TIMEOUT_MS)
+        page.wait_for_function(
+            "(expected) => { const el = document.querySelector('[aria-label=\"Tiêu đề Task\"]'); return Boolean(el && el.value === expected); }",
+            arg=beta["title"],
+            timeout=DEFAULT_TIMEOUT_MS,
+        )
         assert drawer.get_by_label("Tiêu đề Task").input_value() == beta["title"]
 
         # Adjacent task nav ↑ / ↓
@@ -855,14 +868,17 @@ def np_t1_p1_13_non_blocking_side_peek_and_split_create(ctx: E2EContext) -> None
         drawer.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         drawer.get_by_role("button", name=Selectors.SIDE_PEEK_CLOSE).click()
 
-        # Split create dropdown chevron -> task templates menu
-        chevron = page.get_by_role("button", name=re.compile(r"mẫu|template|tùy chọn tạo", re.I)).first
+        # Split create dropdown chevron -> task templates menu (calls POST /api/v1/templates/:id/apply)
+        chevron = page.get_by_role("button", name=Selectors.CREATE_TASK_SPLIT_MENU, exact=True)
         chevron.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         chevron.click()
-        tmpl_item = page.locator('[role="menu"]:visible [role="menuitem"]').first
-        tmpl_item.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
+        tmpl_menu = page.get_by_role("menu", name=Selectors.CREATE_TASK_SPLIT_MENU)
+        tmpl_item = tmpl_menu.locator('[role="menuitem"]').filter(has_not_text="Mở kho mẫu").first
+        tmpl_item.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         with page.expect_response(
-            lambda r: f"/api/v1/databases/{db['id']}/items" in r.url and r.request.method == "POST" and r.status == 201,
+            lambda r: ("/api/v1/templates/" in r.url and "/apply" in r.url or f"/api/v1/databases/{db['id']}/items" in r.url)
+            and r.request.method == "POST"
+            and r.status in (200, 201),
             timeout=DEFAULT_TIMEOUT_MS,
         ) as tmpl_info:
             tmpl_item.click()
@@ -1221,13 +1237,10 @@ def np_t1_p2_06_simple_table_block(ctx: E2EContext) -> None:
         orig_rows = tbl.locator("tr").count()
         assert orig_rows >= 2
 
-        first_cell = tbl.locator("th, td").first
-        first_cell.click()
-        page.keyboard.type("Metric")
-        page.keyboard.press("Tab")
-        page.keyboard.type("Target")
-
-        # Contextual add row button
+        # Exercise contextual add/delete row controls on a body row BEFORE typing header values
+        # (deleteRow deletes the currently focused row, so delete a blank body row rather than the header row!)
+        last_body_cell = tbl.locator("tr").last.locator("td, th").first
+        last_body_cell.click()
         add_row = page.get_by_role("button", name=re.compile(r"thêm hàng|add row", re.I)).first
         if add_row.count() > 0 and add_row.is_visible():
             add_row.click()
@@ -1237,6 +1250,17 @@ def np_t1_p2_06_simple_table_block(ctx: E2EContext) -> None:
                 del_row.click()
                 assert tbl.locator("tr").count() == orig_rows
 
+        first_cell = tbl.locator("th, td").first
+        first_cell.click()
+        page.keyboard.type("Metric")
+        page.keyboard.press("Tab")
+        with page.expect_response(
+            lambda r: f"/api/v1/pages/{doc['id']}" in r.url
+            and r.request.method == "PATCH"
+            and r.status == 200,
+            timeout=DEFAULT_TIMEOUT_MS,
+        ):
+            page.keyboard.type("Target")
         wait_for_page_saved(page)
         page.reload(wait_until="networkidle")
         reloaded_tbl = page.locator(f"{Selectors.PROSEMIRROR} table").first
@@ -1257,7 +1281,7 @@ def np_t1_p2_06_simple_table_block(ctx: E2EContext) -> None:
 def np_t1_p2_07_image_block_upload_caption_resize(ctx: E2EContext) -> None:
     """F19: Image block via /image supporting file upload, URL insert (local upload), caption & resize persistence."""
     admin = ctx.api_client("admin")
-    doc = ctx.create_ephemeral_page("ImageBlockDoc")
+    doc = ctx.create_ephemeral_page("ImageBlockDoc", markdown="First section\n\nSecond section")
     png_path = ctx.screenshot_dir / f"np_t1_p2_07_{ctx.run_id}.png"
     png_path.write_bytes(make_minimal_png())
     track_temp_file(ctx, png_path)
@@ -1268,7 +1292,9 @@ def np_t1_p2_07_image_block_upload_caption_resize(ctx: E2EContext) -> None:
         page = bctx.new_page()
         page.goto(f"{ctx.web_url}/pages/{doc['id']}", wait_until="networkidle")
         pm = page.locator(Selectors.PROSEMIRROR).first
-        pm.click()
+        pm.get_by_text("First section", exact=True).click()
+        page.keyboard.press("End")
+        page.keyboard.press("Enter")
 
         open_slash_menu_and_pick(page, "image", r"Image|Hình ảnh|Ảnh")
         file_input = page.locator('input[type="file"]').first
@@ -1287,7 +1313,7 @@ def np_t1_p2_07_image_block_upload_caption_resize(ctx: E2EContext) -> None:
         )
 
         # Edit caption (required, no silent skip)
-        caption_inp = pm.locator('input[placeholder*="chú thích" i], input[placeholder*="caption" i], figcaption').first
+        caption_inp = pm.locator('input[aria-label="Chú thích ảnh"], input[placeholder*="chú thích" i], input[placeholder*="caption" i]').first
         caption_inp.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         caption_inp.click()
         caption_inp.fill("System Architecture Diagram")
@@ -1301,20 +1327,28 @@ def np_t1_p2_07_image_block_upload_caption_resize(ctx: E2EContext) -> None:
             drag_by_offset(page, resize_handle, dx=-40.0, dy=0.0, steps=8)
 
         # Insert second image using local uploaded URL (hermetic offline Chromium hygiene)
-        page.keyboard.press("Escape")
-        page.keyboard.press("ArrowDown")
+        pm.get_by_text("Second section", exact=True).click()
+        page.keyboard.press("End")
         page.keyboard.press("Enter")
         open_slash_menu_and_pick(page, "image", r"Image|Hình ảnh|Ảnh")
-        url_tab = page.get_by_role("button", name=re.compile(r"URL|liên kết", re.I)).or_(
-            page.get_by_role("tab", name=re.compile(r"URL|liên kết", re.I))
+        img_dlg = page.get_by_role("dialog", name=re.compile(r"Chèn hình ảnh|Image", re.I)).first
+        img_dlg.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+        url_inp = img_dlg.get_by_label("URL hình ảnh").or_(
+            img_dlg.locator('input[type="url"], input[placeholder*="http" i]')
         ).first
-        url_tab.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
-        url_tab.click()
-        url_inp = page.locator('input[type="url"], input[placeholder*="http" i], input[placeholder*="/api/v1/uploads" i]').first
         url_inp.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
         url_inp.fill(second_upload["url"])
-        page.get_by_role("button", name=re.compile(r"Chèn|Insert|Áp dụng", re.I)).first.click()
+        with page.expect_response(
+            lambda r: f"/api/v1/pages/{doc['id']}" in r.url
+            and r.request.method == "PATCH"
+            and r.status == 200,
+            timeout=DEFAULT_TIMEOUT_MS,
+        ):
+            img_dlg.get_by_role("button", name="Chèn ảnh", exact=True).click()
 
+        page.locator(f'{Selectors.PROSEMIRROR} img[src*="/api/v1/uploads/"]').nth(1).wait_for(
+            state="visible", timeout=DEFAULT_TIMEOUT_MS
+        )
         wait_for_page_saved(page)
         page.reload(wait_until="networkidle")
         imgs = page.locator(f'{Selectors.PROSEMIRROR} img[src*="/api/v1/uploads/"]')
@@ -1474,14 +1508,16 @@ def np_t1_p2_11_empty_page_starter(ctx: E2EContext) -> None:
         starter = page.locator(ParitySelectors.EMPTY_STARTER).first
         starter.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
 
-        # Pick a quick template chip
-        tmpl_chip = starter.get_by_role("button", name=re.compile(r"mẫu|meeting|prd|ghi chú|template", re.I)).first
+        # Pick a quick template chip directly (avoid "Mở kho mẫu" gallery button which opens a modal)
+        tmpl_chip = starter.get_by_role("button", name=re.compile(r"meeting|họp|prd|đặc tả|ghi chú|sprint|tài liệu|retro", re.I)).first
+        if tmpl_chip.count() == 0:
+            tmpl_chip = starter.locator("button").nth(1)
         tmpl_chip.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
-        tmpl_chip.click()
-        # If template gallery modal opened, select first template
-        gal_btn = page.locator('[role="dialog"]:visible').get_by_role("button", name=re.compile(r"áp dụng|dùng mẫu|apply", re.I)).first
-        if gal_btn.count() > 0 and gal_btn.is_visible():
-            gal_btn.click()
+        with page.expect_response(
+            lambda r: f"/api/v1/pages/{blank_1['id']}" in r.url and r.request.method == "PATCH" and r.status == 200,
+            timeout=DEFAULT_TIMEOUT_MS,
+        ):
+            tmpl_chip.click()
 
         wait_for_page_saved(page)
         assert len(page.locator(Selectors.PROSEMIRROR).first.inner_text().strip()) > 0
@@ -1698,15 +1734,12 @@ def np_t1_p3_04_view_settings_popover(ctx: E2EContext) -> None:
 
         # Click active tab -> opens View Settings popover
         active_tab.click()
-        pop = page.locator('[role="menu"]:visible, [role="dialog"]:visible').first
+        pop = page.locator('[data-testid="view-settings-popover"]').first
         pop.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
 
-        # Rename view
-        rename_btn = pop.get_by_role("menuitem", name=re.compile(r"đổi tên|rename", re.I)).or_(
-            pop.get_by_role("button", name=re.compile(r"đổi tên|rename", re.I))
-        ).first
-        rename_btn.click()
-        name_inp = page.locator('input:visible').first
+        # Rename view directly via inline input inside View Settings popover
+        name_inp = pop.get_by_label("Đổi tên chế độ xem")
+        name_inp.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
         name_inp.fill(renamed_label)
         with page.expect_response(
             lambda r: f"/api/v1/databases/{db_id}/views/" in r.url and r.request.method == "PATCH" and r.status == 200,
@@ -1728,7 +1761,7 @@ def np_t1_p3_04_view_settings_popover(ctx: E2EContext) -> None:
                     timeout=SHORT_TIMEOUT_MS,
                 )
             tab_loc.click()
-            p = page.locator('[role="menu"]:visible, [role="dialog"]:visible').first
+            p = page.locator('[data-testid="view-settings-popover"]').first
             p.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
             return p
 
@@ -1738,30 +1771,19 @@ def np_t1_p3_04_view_settings_popover(ctx: E2EContext) -> None:
             lambda r: f"/api/v1/databases/{db_id}/views" in r.url and r.request.method == "POST" and r.status == 201,
             timeout=DEFAULT_TIMEOUT_MS,
         ) as dup_info:
-            pop.get_by_role("menuitem", name=re.compile(r"nhân bản|duplicate", re.I)).or_(
-                pop.get_by_role("button", name=re.compile(r"nhân bản|duplicate", re.I))
-            ).first.click()
+            pop.get_by_role("button", name=re.compile(r"nhân bản|duplicate", re.I)).first.click()
         dup_view = dup_info.value.json()["view"]
         dup_view_id = dup_view["id"]
         dup_orig_type = dup_view["type"]
         track_database_view(ctx, db_id, dup_view_id)
 
-        # 3. Layout switch on duplicated view via View Settings popover
+        # 3. Layout switch on duplicated view via View Settings popover (role="radio")
         dup_tab = page.get_by_role("tab", name=re.compile(re.escape(dup_view["name"]))).last
         dup_tab.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         pop = _open_tab_popover(dup_tab)
         target_layout_re = re.compile(r"Danh sách|List", re.I) if dup_orig_type != "list" else re.compile(r"Bảng|Table", re.I)
-        layout_trigger = pop.get_by_role("menuitem", name=re.compile(r"bố cục|layout", re.I)).or_(
-            pop.get_by_role("button", name=re.compile(r"bố cục|layout", re.I))
-        ).first
-        if layout_trigger.count() > 0 and layout_trigger.is_visible():
-            layout_trigger.click()
-        layout_choice = page.locator('[role="menu"]:visible, [role="dialog"]:visible').get_by_role(
-            "menuitem", name=target_layout_re
-        ).or_(
-            page.locator('[role="menu"]:visible, [role="dialog"]:visible').get_by_role("button", name=target_layout_re)
-        ).or_(
-            page.locator('[role="menu"]:visible, [role="dialog"]:visible').get_by_role("option", name=target_layout_re)
+        layout_choice = pop.get_by_role("radio", name=target_layout_re).or_(
+            pop.get_by_role("button", name=target_layout_re)
         ).first
         layout_choice.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
         with page.expect_response(
@@ -1776,18 +1798,19 @@ def np_t1_p3_04_view_settings_popover(ctx: E2EContext) -> None:
         dup_after_layout = next(v for v in views_mid if v["id"] == dup_view_id)
         assert dup_after_layout["type"] != dup_orig_type, f"Layout did not change: {dup_after_layout}"
 
-        # 4. Delete duplicated view via View Settings popover
+        # 4. Delete duplicated view via View Settings popover + confirmation modal
         dup_tab = page.get_by_role("tab", name=re.compile(re.escape(dup_view["name"]))).last
         pop = _open_tab_popover(dup_tab)
+        pop.get_by_role("button", name=re.compile(r"xóa chế độ xem|xóa|delete", re.I)).first.click()
+        confirm_dlg = page.get_by_role("dialog", name="Xác nhận xóa chế độ xem")
+        confirm_dlg.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
         with page.expect_response(
             lambda r: f"/api/v1/databases/{db_id}/views/{dup_view_id}" in r.url
             and r.request.method == "DELETE"
             and r.status == 200,
             timeout=DEFAULT_TIMEOUT_MS,
         ):
-            pop.get_by_role("menuitem", name=re.compile(r"xóa|delete", re.I)).or_(
-                pop.get_by_role("button", name=re.compile(r"xóa|delete", re.I))
-            ).first.click()
+            confirm_dlg.get_by_role("button", name="Xác nhận xóa").click()
 
         views_after = assert_status(admin.get(f"/api/v1/databases/{db_id}"), 200).json_data["views"]
         assert any(v["name"] == renamed_label for v in views_after)
@@ -1815,17 +1838,17 @@ def np_t1_p3_05_clean_toolbar_and_save_for_everyone(ctx: E2EContext) -> None:
             )
 
         # Apply a priority filter to trigger unsaved view banner
-        page.get_by_role("button", name=re.compile(r"Lọc|Filter", re.I)).first.click()
-        add_rule = page.get_by_role("button", name=re.compile(r"thêm điều kiện|thêm bộ lọc|add filter", re.I)).first
-        if add_rule.count() > 0 and add_rule.is_visible():
-            add_rule.click()
-        # Pick priority=high in popover if select/combobox present
-        selects = page.locator('[role="dialog"] select, [role="menu"] select, [data-testid="filter-builder"] select')
-        if selects.count() >= 1:
-            select_option_matching(selects.first, re.compile(r"Độ ưu tiên|Priority", re.I))
-        val_inp = page.locator('[role="dialog"] input:visible, [data-testid="filter-builder"] input:visible').first
-        if val_inp.count() > 0:
-            val_inp.fill("high")
+        page.locator('[data-testid="toolbar-filter-btn"]').click()
+        pop = page.locator('[data-testid="filter-builder-popover"]')
+        pop.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
+        pop.get_by_role("button", name="Thêm bộ lọc").click()
+        pop.get_by_label("Thuộc tính lọc 1").select_option("priority")
+        val_el = pop.get_by_label("Giá trị lọc 1")
+        if val_el.evaluate("el => el.tagName.toLowerCase()") == "select":
+            val_el.select_option("high")
+        else:
+            val_el.fill("high")
+        page.keyboard.press("Escape")
 
         save_all_btn = page.get_by_role("button", name=re.compile(r"Lưu cho mọi người|Save for everyone", re.I)).first
         save_all_btn.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
@@ -1864,16 +1887,18 @@ def np_t1_p3_06_per_view_visible_properties_toggle_and_reorder(ctx: E2EContext) 
         page.goto(f"{ctx.web_url}/databases/{db_id}", wait_until="networkidle")
         page.get_by_role("tab", name=re.compile(r"Bảng chi tiết|Table", re.I)).first.click()
 
-        page.get_by_role("button", name=re.compile(r"Thuộc tính|Properties", re.I)).first.click()
-        pop = page.locator('[role="dialog"]:visible, [role="menu"]:visible').first
+        page.locator('[data-testid="toolbar-properties-btn"]').click()
+        pop = page.locator('[data-testid="properties-visibility-popover"]')
         pop.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
 
-        # Toggle visibility of Priority (hide) — required, no silent skip
-        prio_toggle = pop.get_by_role("switch", name=re.compile(r"Độ ưu tiên|Priority", re.I)).or_(
-            pop.get_by_role("checkbox", name=re.compile(r"Độ ưu tiên|Priority", re.I))
-        ).or_(pop.get_by_role("button", name=re.compile(r"Độ ưu tiên|Priority", re.I))).first
+        # Toggle Points ON (if currently hidden in default table view) and Priority OFF
+        points_show = pop.get_by_role("switch", name=re.compile(r"Hiện thuộc tính Points", re.I)).first
+        if points_show.count() > 0 and points_show.is_visible():
+            points_show.click()
+        prio_toggle = pop.get_by_role("switch", name=re.compile(r"Ẩn thuộc tính Độ ưu tiên|Độ ưu tiên|Priority", re.I)).first
         prio_toggle.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         prio_toggle.click()
+        page.keyboard.press("Escape")
 
         save_btn = page.get_by_role("button", name=re.compile(r"Lưu cho mọi người|Save for everyone", re.I)).first
         save_btn.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
@@ -1932,16 +1957,18 @@ def np_t1_p3_07_custom_filter_builder_and_date_presets(ctx: E2EContext) -> None:
         page.goto(f"{ctx.web_url}/databases/{db_id}", wait_until="networkidle")
         page.get_by_role("tab", name=re.compile(r"Bảng chi tiết|Table", re.I)).first.click()
 
-        page.get_by_role("button", name=re.compile(r"Lọc|Filter", re.I)).first.click()
+        page.locator('[data-testid="toolbar-filter-btn"]').click()
+        pop = page.locator('[data-testid="filter-builder-popover"]')
+        pop.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
         # Test quick date preset 'Quá hạn' -> shows OverdueTask only
-        overdue_chip = page.get_by_role("button", name=re.compile(r"Quá hạn|Overdue", re.I)).first
+        overdue_chip = pop.locator('[data-testid="date-preset-overdue"]')
         overdue_chip.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         overdue_chip.click()
         page.locator("tbody").get_by_text(overdue["title"]).first.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         assert page.locator("tbody tr").filter(has_text=week_t["title"]).count() == 0
 
         # Switch preset to 'Hôm nay' -> shows TodayTask
-        today_chip = page.get_by_role("button", name=re.compile(r"Hôm nay|Today", re.I)).first
+        today_chip = pop.locator('[data-testid="date-preset-today"]')
         today_chip.click()
         page.locator("tbody").get_by_text(today_t["title"]).first.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
     finally:
@@ -1977,8 +2004,8 @@ def np_t1_p3_08_multi_sort_ui(ctx: E2EContext) -> None:
         page.get_by_role("tab", name=re.compile(r"Bảng chi tiết|Table", re.I)).first.click()
 
         # Drive sort rule selection via Sort popover UI + 'Lưu cho mọi người'
-        page.get_by_role("button", name=re.compile(r"Sắp xếp|Sort", re.I)).first.click()
-        pop = page.locator('[role="dialog"]:visible, [role="menu"]:visible').first
+        page.locator('[data-testid="toolbar-sort-btn"]').click()
+        pop = page.locator('[data-testid="sort-builder-popover"]')
         pop.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
         add_sort = pop.get_by_role("button", name=re.compile(r"thêm sắp xếp|add sort", re.I)).first
         if add_sort.count() > 0 and add_sort.is_visible():
@@ -2061,32 +2088,33 @@ def np_t1_p3_09_dynamic_group_by_and_hide_empty(ctx: E2EContext) -> None:
         page = bctx.new_page()
         page.goto(f"{ctx.web_url}/databases/{db_id}", wait_until="networkidle")
 
-        group_btn = page.get_by_role("button", name=re.compile(r"Nhóm|Group", re.I)).first
+        group_btn = page.locator('[data-testid="toolbar-group-btn"]')
         group_btn.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         group_btn.click()
+        group_pop = page.locator('[data-testid="group-by-popover"]')
+        group_pop.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
 
         # Group by Squad (custom select)
-        page.get_by_role("option", name=re.compile(r"Squad", re.I)).or_(
-            page.get_by_role("menuitem", name=re.compile(r"Squad", re.I))
-        ).or_(page.get_by_role("button", name=re.compile(r"Squad", re.I))).first.click()
+        group_pop.get_by_role("option", name=re.compile(r"Squad", re.I)).first.click()
         page.get_by_text("Alpha Squad", exact=False).first.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
 
         # Toggle Hide empty groups -> Beta Squad hides
-        if page.get_by_role("switch", name=re.compile(r"ẩn nhóm trống|hide empty", re.I)).count() == 0:
+        if group_pop.count() == 0 or not group_pop.is_visible():
             group_btn.click()
-        hide_empty = page.get_by_role("switch", name=re.compile(r"ẩn nhóm trống|hide empty", re.I)).or_(
-            page.get_by_role("checkbox", name=re.compile(r"ẩn nhóm trống|hide empty", re.I))
-        ).or_(page.get_by_role("button", name=re.compile(r"ẩn nhóm trống|hide empty", re.I))).first
+            group_pop.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
+        hide_empty = group_pop.get_by_role("switch", name=re.compile(r"ẩn nhóm trống|hide empty", re.I)).or_(
+            group_pop.get_by_role("switch")
+        ).first
         if hide_empty.count() > 0 and hide_empty.is_visible():
             hide_empty.click()
             assert page.get_by_text("Beta Squad", exact=False).count() == 0 or not page.get_by_text("Beta Squad", exact=False).first.is_visible()
+        page.keyboard.press("Escape")
 
         # Switch to List view and group by Assignee (person)
         page.get_by_role("tab", name=re.compile(r"Danh sách|List", re.I)).first.click()
         group_btn.click()
-        page.get_by_role("option", name=re.compile(r"Người phụ trách|Assignee", re.I)).or_(
-            page.get_by_role("menuitem", name=re.compile(r"Người phụ trách|Assignee", re.I))
-        ).or_(page.get_by_role("button", name=re.compile(r"Người phụ trách|Assignee", re.I))).first.click()
+        group_pop.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
+        group_pop.get_by_role("option", name=re.compile(r"Người phụ trách|Assignee", re.I)).first.click()
         page.get_by_text(member_user["displayName"], exact=False).first.wait_for(
             state="visible", timeout=DEFAULT_TIMEOUT_MS
         )
@@ -2117,6 +2145,14 @@ def np_t1_p3_10_table_pro_resize_header_menu_calculate(ctx: E2EContext) -> None:
         page.goto(f"{ctx.web_url}/databases/{db_id}", wait_until="networkidle")
         page.get_by_role("tab", name=re.compile(r"Bảng chi tiết|Table", re.I)).first.click()
 
+        # Enable custom property 'Points' via Properties visibility popover (default table view shows core keys only)
+        if page.locator("thead th").filter(has_text="Points").count() == 0:
+            page.locator('[data-testid="toolbar-properties-btn"]').click()
+            props_pop = page.locator('[data-testid="properties-visibility-popover"]')
+            props_pop.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
+            props_pop.get_by_role("switch", name=re.compile(r"Points", re.I)).first.click()
+            page.keyboard.press("Escape")
+
         # 1. Column header click menu (sort/hide/rename)
         points_th = page.locator("thead th").filter(has_text="Points").first
         points_th.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
@@ -2125,7 +2161,7 @@ def np_t1_p3_10_table_pro_resize_header_menu_calculate(ctx: E2EContext) -> None:
             header_trigger.click()
         else:
             points_th.click()
-        hdr_menu = page.locator('[role="menu"]:visible, [role="dialog"]:visible').first
+        hdr_menu = page.locator('[data-testid="column-header-menu"], [role="menu"]:visible, [role="dialog"]:visible').first
         hdr_menu.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
         sort_desc_item = hdr_menu.get_by_role("menuitem", name=re.compile(r"Giảm|Desc|Sắp xếp", re.I)).or_(
             hdr_menu.get_by_role("button", name=re.compile(r"Giảm|Desc|Sắp xếp", re.I))
@@ -2150,14 +2186,14 @@ def np_t1_p3_10_table_pro_resize_header_menu_calculate(ctx: E2EContext) -> None:
         # 3. Calculate footer row: select Sum on Points -> assert exact sum '20' in tfoot
         tfoot = page.locator("tfoot, [data-testid='table-calculate-row']").first
         tfoot.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
-        calc_btn = tfoot.locator('[data-testid*="calc-points"]').or_(
-            tfoot.get_by_role("button", name=re.compile(r"tính toán|calculate|count|đếm|tổng|sum", re.I))
-        ).first
+        calc_btn = tfoot.locator('[data-testid="table-calc-cell-points"]').first
         calc_btn.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         calc_btn.click()
-        sum_opt = page.get_by_role("menuitem", name=re.compile(r"Tổng|Sum", re.I)).or_(
-            page.get_by_role("option", name=re.compile(r"Tổng|Sum", re.I))
-        ).or_(page.get_by_role("button", name=re.compile(r"Tổng|Sum", re.I))).first
+        calc_pop = page.locator('[data-testid="calculate-mode-popover"]')
+        calc_pop.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
+        sum_opt = calc_pop.locator('[data-calc-mode="sum"]').or_(
+            calc_pop.get_by_role("option", name=re.compile(r"Tổng|Sum", re.I))
+        ).first
         sum_opt.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
         sum_opt.click()
         page.wait_for_function(
@@ -2187,7 +2223,7 @@ def np_t1_p3_11_table_pro_bulk_selection_and_batch_bar(ctx: E2EContext) -> None:
             row = page.locator("tbody tr").filter(has_text=task_obj["title"]).first
             row.locator('input[type="checkbox"]').first.check()
 
-        bulk_bar = page.locator('[data-testid="table-bulk-bar"], [role="region"][aria-label*="hàng loạt" i], [role="toolbar"]').filter(
+        bulk_bar = page.locator('[data-testid="table-batch-bar"], [data-testid="table-bulk-bar"], [role="region"][aria-label*="hàng loạt" i], [role="toolbar"]').filter(
             has_text=re.compile(r"2|đã chọn", re.I)
         ).first
         bulk_bar.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
@@ -2209,17 +2245,18 @@ def np_t1_p3_11_table_pro_bulk_selection_and_batch_bar(ctx: E2EContext) -> None:
         items_after = assert_status(admin.get(f"/api/v1/databases/{db_id}"), 200).json_data["items"]
         assert all(it["statusKey"] == "in_progress" for it in items_after)
 
-        # Re-select both and batch delete
+        # Re-select both and batch delete (confirm safety modal)
         page.get_by_role("tab", name=re.compile(r"Bảng chi tiết|Table", re.I)).first.click()
         page.locator('thead input[type="checkbox"]').first.check()
         bulk_bar.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+        bulk_bar.get_by_role("button", name=re.compile(r"Xóa|Delete", re.I)).first.click()
         with page.expect_response(
             lambda r: f"/api/v1/databases/{db_id}/items/bulk-delete" in r.url
             and r.request.method == "POST"
             and r.status == 200,
             timeout=DEFAULT_TIMEOUT_MS,
         ):
-            bulk_bar.get_by_role("button", name=re.compile(r"Xóa|Delete", re.I)).first.click()
+            confirm_bulk_delete_if_modal(page)
         assert len(assert_status(admin.get(f"/api/v1/databases/{db_id}"), 200).json_data["items"]) == 0
     finally:
         bctx.close()
@@ -2246,7 +2283,7 @@ def np_t1_p3_12_timeline_drag_shift_and_edge_resize(ctx: E2EContext) -> None:
     try:
         page = bctx.new_page()
         page.goto(f"{ctx.web_url}/databases/{db_id}", wait_until="networkidle")
-        page.get_by_role("tab", name=re.compile(r"Timeline|Dòng thời gian", re.I)).first.click()
+        ensure_timeline_tab(page)
 
         bar = page.locator(f'[data-testid="{ParitySelectors.TIMELINE_BAR_PREFIX}{task["id"]}"]')
         bar.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
@@ -2290,10 +2327,17 @@ def np_t1_p3_13_timeline_click_schedule_and_table_toggle(ctx: E2EContext) -> Non
     try:
         page = bctx.new_page()
         page.goto(f"{ctx.web_url}/databases/{db_id}", wait_until="networkidle")
-        page.get_by_role("tab", name=re.compile(r"Timeline|Dòng thời gian", re.I)).first.click()
+        ensure_timeline_tab(page)
 
-        # Click empty day cell on unscheduled row
-        day_cell = page.locator(f'[data-testid^="timeline-cell-{task["id"]}-"], [data-timeline-item="{task["id"]}"] [data-date]').first
+        # Click 'Chọn ngày' on unscheduled task -> reveals inline timeline pick row -> click day cell to schedule
+        pick_btn = page.locator(f'[data-testid="timeline-pick-date-{task["id"]}"]').first
+        if pick_btn.count() > 0 and pick_btn.is_visible():
+            pick_btn.click()
+            day_cell = page.locator(f'[data-testid^="timeline-unsched-cell-{task["id"]}-"]').first
+        else:
+            day_cell = page.locator(
+                f'[data-testid^="timeline-cell-{task["id"]}-"], [data-timeline-item="{task["id"]}"] [data-date]'
+            ).first
         day_cell.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         with page.expect_response(
             lambda r: f"/api/v1/databases/{db_id}/items/{task['id']}" in r.url
@@ -2370,15 +2414,22 @@ def np_t1_p3_14_calendar_view_dnd_and_day_create(ctx: E2EContext) -> None:
             f"Expected dueDate starting with {target_due_ymd}, got {after_drag['dueDate']}"
         )
 
-        # Click day cell '+' to create new task pre-scheduled on target_due_ymd
+        # Click day cell '+' -> opens quick-create form -> fill title & submit pre-scheduled on target_due_ymd
         target_cell.hover()
-        add_btn = target_cell.get_by_role("button", name=re.compile(r"thêm|\+|tạo", re.I)).first
+        add_btn = target_cell.locator(f'[data-testid="calendar-add-{target_due_ymd}"]').or_(
+            target_cell.get_by_role("button", name=re.compile(r"thêm|\+|tạo", re.I))
+        ).first
         if add_btn.count() > 0 and add_btn.is_visible():
+            add_btn.click()
+            quick_form = page.locator('[data-testid="calendar-quick-create-form"]')
+            quick_form.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
+            title_inp = quick_form.get_by_label("Tiêu đề công việc mới")
+            title_inp.fill(ctx.tag("CalQuickTask"))
             with page.expect_response(
                 lambda r: f"/api/v1/databases/{db_id}/items" in r.url and r.request.method == "POST" and r.status == 201,
                 timeout=DEFAULT_TIMEOUT_MS,
             ) as created_info:
-                add_btn.click()
+                title_inp.press("Enter")
             created_item = created_info.value.json()["item"]
             ctx.cleanup.track_item(db_id, created_item["id"], created_item.get("pageId"))
             assert (created_item["dueDate"] or "").startswith(target_due_ymd), (
@@ -2451,18 +2502,18 @@ def np_t1_p3_16_sidebar_dnd_reorder_and_nesting(ctx: E2EContext) -> None:
         page = bctx.new_page()
         page.goto(f"{ctx.web_url}/spaces/{sp['id']}", wait_until="networkidle")
         sb = visible_sidebar(page)
-        row_a = sb.get_by_role("link", name=re.compile(re.escape(page_a["title"]))).first
-        row_b = sb.get_by_role("link", name=re.compile(re.escape(page_b["title"]))).first
-        row_c = sb.get_by_role("link", name=re.compile(re.escape(page_c["title"]))).first
+        row_a = sb.locator(f'[data-testid="sidebar-page-{page_a["id"]}"]').first
+        row_b = sb.locator(f'[data-testid="sidebar-page-{page_b["id"]}"]').first
+        row_c = sb.locator(f'[data-testid="sidebar-page-{page_c["id"]}"]').first
         row_a.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         row_c.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
 
-        # Drag C above A (reorder sibling)
+        # Drag C onto top 7px before-strip of A (reorder sibling)
         with page.expect_response(
             lambda r: f"/api/v1/pages/{page_c['id']}/move" in r.url and r.request.method == "POST" and r.status == 200,
             timeout=DEFAULT_TIMEOUT_MS,
         ):
-            drag_locator_to_locator(page, row_c, row_a, target_offset_y_ratio=0.15, steps=16)
+            drag_locator_to_locator(page, row_c, row_a, target_offset_y_ratio=0.08, steps=16)
 
         # Drag B onto A center (nest as child)
         with page.expect_response(
@@ -2651,8 +2702,10 @@ def np_t1_p4_02_inline_comments_bubble_margin_and_resolve(ctx: E2EContext) -> No
             state="visible", timeout=DEFAULT_TIMEOUT_MS
         )
 
-        # Resolve thread and verify persistence across reload
-        resolve_btn = page.get_by_role("button", name=re.compile(r"Giải quyết|Resolve", re.I)).first
+        # Resolve thread and verify persistence across reload (scope to main/exact label so sidebar page titles never collide)
+        resolve_btn = page.locator('[data-testid="inline-resolve-btn"]').or_(
+            page.locator("main").get_by_role("button", name=re.compile(r"^Giải quyết$|^Resolve$", re.I))
+        ).first
         resolve_btn.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         with page.expect_response(
             lambda r: "/comments/" in r.url and "/resolve" in r.url and r.request.method == "PATCH" and r.status == 200,
@@ -2719,6 +2772,9 @@ def np_t1_p4_03_inbox_notifications_triggers_and_ws(ctx: E2EContext) -> None:
         inbox_link.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
         inbox_link.click()
         mp.wait_for_url("**/inbox", timeout=DEFAULT_TIMEOUT_MS)
+        mp.locator("main").get_by_text("AssignedToMember", exact=False).first.wait_for(
+            state="visible", timeout=DEFAULT_TIMEOUT_MS
+        )
         body_text = mp.locator("main").inner_text()
         assert task["title"] in body_text or "AssignedToMember" in body_text
 
@@ -2741,7 +2797,7 @@ def np_t1_p4_04_inbox_mark_read_due_soon_and_read_all(ctx: E2EContext) -> None:
         200,
     )
 
-    notifs = assert_status(member.get("/api/v1/notifications"), 200).json_data.get("items", [])
+    notifs = extract_api_list(assert_status(member.get("/api/v1/notifications"), 200).json_data, "notifications")
     assert len(notifs) >= 1
     assert any(n.get("type") == "due_soon" for n in notifs), f"Expected due_soon notification: {notifs}"
 
@@ -2782,7 +2838,10 @@ def np_t1_p4_05_activity_log_page_and_task(ctx: E2EContext) -> None:
     assert_status(admin.post(f"/api/v1/pages/{doc['id']}/lock", json_body={"isLocked": True}), 200)
     assert_status(admin.post(f"/api/v1/pages/{doc['id']}/lock", json_body={"isLocked": False}), 200)
 
-    page_act = assert_status(admin.get(f"/api/v1/pages/{doc['id']}/activity"), 200).json_data.get("items", [])
+    page_act = extract_api_list(
+        assert_status(admin.get(f"/api/v1/pages/{doc['id']}/activity"), 200).json_data,
+        "activities",
+    )
     assert len(page_act) >= 2, f"Expected page activity entries, got {page_act}"
 
     task = ctx.create_ephemeral_task("ActivityTask", status_key="todo", priority_key="medium")
@@ -2793,26 +2852,33 @@ def np_t1_p4_05_activity_log_page_and_task(ctx: E2EContext) -> None:
         ),
         200,
     )
-    task_act = assert_status(
-        admin.get(f"/api/v1/databases/{seed['database']['id']}/items/{task['id']}/activity"), 200
-    ).json_data.get("items", [])
+    task_act = extract_api_list(
+        assert_status(
+            admin.get(f"/api/v1/databases/{seed['database']['id']}/items/{task['id']}/activity"), 200
+        ).json_data,
+        "activities",
+    )
     assert len(task_act) >= 1, f"Expected task activity entries, got {task_act}"
 
     bctx = ctx.new_browser_context(role="admin", viewport=DESKTOP_VIEWPORT)
     try:
         page = bctx.new_page()
         page.goto(f"{ctx.web_url}/pages/{doc['id']}", wait_until="networkidle")
-        act_btn = page.get_by_role("button", name=re.compile(r"Hoạt động|Activity", re.I)).first
-        if act_btn.count() > 0 and act_btn.is_visible():
-            act_btn.click()
+        act_tab = page.locator('main [role="tablist"][aria-label="Thảo luận và hoạt động"]').get_by_role(
+            "tab", name=re.compile(r"Hoạt động|Activity", re.I)
+        ).first
+        act_tab.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+        act_tab.click()
         page.locator(ParitySelectors.ACTIVITY_PANEL).first.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
 
         page.goto(f"{ctx.web_url}/databases/{seed['database']['id']}?item={task['id']}", wait_until="networkidle")
         drawer = page.get_by_role("dialog", name=Selectors.SIDE_PEEK_DIALOG)
         drawer.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
-        d_act_btn = drawer.get_by_role("button", name=re.compile(r"Hoạt động|Activity", re.I)).first
-        if d_act_btn.count() > 0 and d_act_btn.is_visible():
-            d_act_btn.click()
+        d_act_tab = drawer.get_by_role("tab", name=re.compile(r"Hoạt động|Activity", re.I)).or_(
+            drawer.get_by_role("button", name=re.compile(r"Hoạt động|Activity", re.I))
+        ).first
+        d_act_tab.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+        d_act_tab.click()
         drawer.locator(ParitySelectors.ACTIVITY_PANEL).first.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
     finally:
         bctx.close()
@@ -2902,18 +2968,23 @@ def np_t1_p4_07_page_version_history_diff_and_restore(ctx: E2EContext) -> None:
 
         drawer = page.locator(ParitySelectors.VERSION_DRAWER).first
         drawer.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
-        drawer.get_by_text("Snapshot V1", exact=False).first.click()
+        v1_item = drawer.locator(f'[data-testid="version-history-item"][data-version-number="{v1["versionNumber"]}"]').first
+        v1_item.wait_for(state="visible", timeout=DEFAULT_TIMEOUT_MS)
+        v1_item.click()
         drawer.get_by_text("V1 Original Content", exact=False).first.wait_for(
             state="visible", timeout=DEFAULT_TIMEOUT_MS
         )
 
+        drawer.get_by_role("button", name=re.compile(r"Khôi phục phiên bản này|Khôi phục|Restore", re.I)).first.click()
+        confirm_box = drawer.locator('[data-testid="version-restore-confirm"]')
+        confirm_box.wait_for(state="visible", timeout=SHORT_TIMEOUT_MS)
         with page.expect_response(
             lambda r: f"/api/v1/pages/{doc['id']}/versions/{v1['id']}/restore" in r.url
             and r.request.method == "POST"
             and r.status == 200,
             timeout=DEFAULT_TIMEOUT_MS,
         ):
-            drawer.get_by_role("button", name=re.compile(r"Khôi phục|Restore", re.I)).first.click()
+            confirm_box.get_by_role("button", name=re.compile(r"Xác nhận khôi phục", re.I)).click()
 
         page.reload(wait_until="networkidle")
         assert "V1 Original Content" in page.locator(Selectors.PROSEMIRROR).first.inner_text()

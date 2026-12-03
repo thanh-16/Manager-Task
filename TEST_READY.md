@@ -1,7 +1,7 @@
 # TeamDesk Notion Parity E2E Test Suite — `TEST_READY` (`F40`)
 
-**Status:** **READY FOR M5 UNIFICATION & EXECUTION**  
-**Timestamp:** `2026-12-01T20:01Z`  
+**Status:** **M5 UNIFIED & VERIFIED — 281/281 PASS (149/149 Legacy + 132/132 Notion Parity)**  
+**M5 Verification Timestamp:** `2026-12-03T06:31Z` (Run `663921aa`, `console_errors=0`, `page_errors=0`, `unexpected_http=0`, `cleanup_warnings=0`)  
 **Track Orchestrator:** `sub_orch_e2e` (`f17d36c025a27e9dbc4d895cafd471a0`)  
 **Verification Gate (Iteration 2):** **PASS (5/5 Unanimous)**
 - **Forensic Auditor (`teamwork_preview_auditor_e2e_r2`):** `CLEAN`
@@ -88,5 +88,5 @@ python3 -X utf8 e2e/verify_notion_parity.py --tier 3 --report-json e2e_out/np_t3
 python3 -X utf8 e2e/verify_notion_parity.py --tier 4 --report-json e2e_out/np_t4.json
 ```
 
-### M5 Zero-Adapter Merge into `e2e/verify_teamdesk.py`
-Every test in `TIER1_PARITY_TESTS`..`TIER4_PARITY_TESTS` is a frozen `ParityTestCase(TestCase)` (`isinstance(tc, TestCase) == True`) with disjoint unique IDs (`NP-T1..T4-*`) and disjoint areas (`13..16` vs legacy `01..12`). In M5 Phase 1, `e2e/verify_teamdesk.py` can splice them straight into `ALL_TESTS` to execute all **281 E2E tests** (`149` legacy + `132` Notion Parity) under one unified runner.
+### M5 Zero-Adapter Merge into `e2e/verify_teamdesk.py` (COMPLETED)
+Every test in `TIER1_PARITY_TESTS`..`TIER4_PARITY_TESTS` is a frozen `ParityTestCase(TestCase)` (`isinstance(tc, TestCase) == True`) with disjoint unique IDs (`NP-T1..T4-*`) and disjoint areas (`13..16` vs legacy `01..12`). In M5 (F41), `e2e/verify_teamdesk.py` spliced them directly into `ALL_TESTS` (**281 total E2E tests** = `149` legacy + `132` Notion Parity), added `--suite legacy|parity|all` / `--phase 1..4|all` / live-DB guard (`validate_test_database_url`), aligned UI login helpers to the Notion 2-step Login flow (`#login-email` -> `Tiếp tục` -> `#login-password` -> `Đăng nhập vào Workspace`), and passed **281/281 (0 failed, 0 console/page/HTTP/cleanup errors)** against `teamdesk_test`.

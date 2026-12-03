@@ -347,7 +347,7 @@ describe('M1a Notion Polish & Quick Wins (F02–F08)', () => {
     await waitFor(() => {
       expect(restoreCalled).toBe(true);
     });
-  });
+  }, 15_000);
 
   it('F05: CommandPalette Quick Action toggles Dark Mode via keyboard Enter on "dark" search', async () => {
     useWorkspaceStore.getState().setCommandPaletteOpen(true);

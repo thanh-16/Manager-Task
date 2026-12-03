@@ -1,4 +1,8 @@
-"""Main CLI entrypoint for TeamDesk 4-Tier Opaque-Box Playwright E2E Suite."""
+"""Main CLI entrypoint for the unified TeamDesk 4-Tier Opaque-Box Playwright E2E Suite.
+
+M5 (F41) unification: 149 legacy tests (areas 01..12) + 132 Notion Parity tests
+(``ParityTestCase(TestCase)``, areas 13..16, Phases 1-4, F02-F39) = 281 tests under one runner.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +11,7 @@ import json
 import sys
 import time
 import traceback
+from collections import Counter
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,27 +21,69 @@ if _THIS_DIR not in sys.path:
 
 from playwright.sync_api import sync_playwright
 
-from e2e_config import DEFAULT_API_URL, DEFAULT_DATABASE_URL, DEFAULT_SCREENSHOT_DIR, DEFAULT_WEB_URL
+from e2e_config import (
+    DEFAULT_API_URL,
+    DEFAULT_DATABASE_URL,
+    DEFAULT_SCREENSHOT_DIR,
+    DEFAULT_WEB_URL,
+    validate_test_database_url,
+)
 from e2e_helpers import ApiClient, CleanupRegistry, E2EContext, ScopedAuditor, TestCase
 from e2e_runner import ManagedServers
+from notion_parity_helpers import ParityTestCase
 from tier1_features import TIER1_TESTS
+from tier1_notion_parity import TIER1_PARITY_TESTS
 from tier2_boundaries import TIER2_TESTS
+from tier2_notion_parity import TIER2_PARITY_TESTS
 from tier3_cross_feature import TIER3_TESTS
+from tier3_notion_parity import TIER3_PARITY_TESTS
+from tier4_notion_parity import TIER4_PARITY_TESTS
 from tier4_scenarios_mobile import TIER4_TESTS
 
 
-ALL_TESTS: list[TestCase] = [*TIER1_TESTS, *TIER2_TESTS, *TIER3_TESTS, *TIER4_TESTS]
+LEGACY_TESTS: list[TestCase] = [*TIER1_TESTS, *TIER2_TESTS, *TIER3_TESTS, *TIER4_TESTS]
+PARITY_TESTS: list[TestCase] = [
+    *TIER1_PARITY_TESTS,
+    *TIER2_PARITY_TESTS,
+    *TIER3_PARITY_TESTS,
+    *TIER4_PARITY_TESTS,
+]
+# Zero-adapter splice (TEST_READY.md §3): legacy Tiers 1-4 run first, then Notion Parity Tiers 1-4,
+# preserving the exact intra-suite ordering each suite was validated under.
+ALL_TESTS: list[TestCase] = [*LEGACY_TESTS, *PARITY_TESTS]
+
+
+def assert_unique_test_ids(tests: list[TestCase]) -> None:
+    id_counts = Counter(tc.test_id for tc in tests)
+    duplicates = sorted(test_id for test_id, count in id_counts.items() if count > 1)
+    if duplicates:
+        raise RuntimeError(f"Duplicate E2E test IDs in unified suite: {duplicates}")
+
+
+assert_unique_test_ids(ALL_TESTS)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="TeamDesk 4-Tier Opaque-Box Playwright E2E Verification Suite"
+        description="TeamDesk unified 4-Tier Opaque-Box Playwright E2E Verification Suite (legacy + Notion Parity)"
     )
     parser.add_argument(
         "--tier",
         choices=["1", "2", "3", "4", "all"],
         default="all",
         help="Select which test tier to execute (default: all).",
+    )
+    parser.add_argument(
+        "--suite",
+        choices=["legacy", "parity", "all"],
+        default="all",
+        help="Select legacy (149), Notion Parity (132), or all (281) tests (default: all).",
+    )
+    parser.add_argument(
+        "--phase",
+        choices=["1", "2", "3", "4", "all"],
+        default="all",
+        help="Restrict to Notion Parity tests of this phase (only parity tests carry a phase).",
     )
     parser.add_argument(
         "--no-spawn",
@@ -56,7 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--database-url",
         default=DEFAULT_DATABASE_URL,
-        help="Optional PostgreSQL connection string override when spawning API.",
+        help="PostgreSQL connection string when spawning API (must target a '*test*' database).",
     )
     parser.add_argument(
         "--headed",
@@ -76,7 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--filter",
         default=None,
-        help="Run only tests whose ID or title matches this case-insensitive substring.",
+        help="Run only tests whose ID, title, or Notion Parity feature tag (e.g. F14) matches this substring.",
     )
     parser.add_argument(
         "--cleanup",
@@ -92,11 +139,34 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def select_tests(tier: str, filter_substr: str | None) -> list[TestCase]:
-    selected = ALL_TESTS if tier == "all" else [t for t in ALL_TESTS if str(t.tier) == tier]
+def is_parity_test(tc: TestCase) -> bool:
+    return isinstance(tc, ParityTestCase)
+
+
+def select_tests(
+    tier: str,
+    filter_substr: str | None,
+    suite: str = "all",
+    phase: str = "all",
+) -> list[TestCase]:
+    selected = ALL_TESTS
+    if suite == "legacy":
+        selected = [t for t in selected if not is_parity_test(t)]
+    elif suite == "parity":
+        selected = [t for t in selected if is_parity_test(t)]
+    if phase != "all":
+        selected = [t for t in selected if isinstance(t, ParityTestCase) and str(t.phase) == phase]
+    if tier != "all":
+        selected = [t for t in selected if str(t.tier) == tier]
     if filter_substr:
         needle = filter_substr.lower()
-        selected = [t for t in selected if needle in t.test_id.lower() or needle in t.title.lower()]
+        selected = [
+            t
+            for t in selected
+            if needle in t.test_id.lower()
+            or needle in t.title.lower()
+            or (isinstance(t, ParityTestCase) and any(needle in feat.lower() for feat in t.features))
+        ]
     return selected
 
 
@@ -104,19 +174,31 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    selected = select_tests(args.tier, args.filter)
+    selected = select_tests(args.tier, args.filter, args.suite, args.phase)
     if not selected:
         print(
-            f"[E2E] ERROR: Zero tests matched (--tier={args.tier}, --filter={args.filter!r}). Refusing hollow 0-test pass.",
+            f"[E2E] ERROR: Zero tests matched (--suite={args.suite}, --tier={args.tier}, --phase={args.phase}, "
+            f"--filter={args.filter!r}). Refusing hollow 0-test pass.",
             file=sys.stderr,
         )
         return 2
 
+    legacy_count = sum(1 for t in selected if not is_parity_test(t))
+    parity_count = len(selected) - legacy_count
+
     if args.list_tests:
         for tc in selected:
-            print(f"{tc.test_id}\tTier {tc.tier}\tArea {tc.area:02d}\t{tc.title}")
-        print(f"Total: {len(selected)} tests")
+            if isinstance(tc, ParityTestCase):
+                extra = f"\tPhase {tc.phase}\t[{','.join(tc.features)}]"
+            else:
+                extra = "\tLegacy"
+            print(f"{tc.test_id}\tTier {tc.tier}\tArea {tc.area:02d}{extra}\t{tc.title}")
+        print(f"Total: {len(selected)} tests (legacy={legacy_count}, notion_parity={parity_count})")
         return 0
+
+    database_url = args.database_url
+    if not args.no_spawn:
+        database_url = validate_test_database_url(database_url)
 
     screenshot_dir = Path(args.screenshot_dir).resolve()
     screenshot_dir.mkdir(parents=True, exist_ok=True)
@@ -133,9 +215,12 @@ def main(argv: list[str] | None = None) -> int:
         web_url=web_url,
         log_dir=screenshot_dir,
         no_spawn=args.no_spawn,
-        database_url=args.database_url,
+        database_url=database_url,
     ):
-        print(f"[E2E] Run {run_id}: API={api_url} WEB={web_url} | Executing {len(selected)} tests...")
+        print(
+            f"[E2E] Run {run_id}: API={api_url} WEB={web_url} | Executing {len(selected)} tests "
+            f"(legacy={legacy_count}, notion_parity={parity_count})..."
+        )
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=not args.headed)
             auditor = ScopedAuditor()
@@ -164,17 +249,20 @@ def main(argv: list[str] | None = None) -> int:
                         status = "FAIL"
                         err_msg = f"{exc}\n{traceback.format_exc(limit=4)}"
                     dur_ms = int((time.monotonic() - t0) * 1000)
-                    results.append(
-                        {
-                            "test_id": tc.test_id,
-                            "tier": tc.tier,
-                            "area": tc.area,
-                            "title": tc.title,
-                            "status": status,
-                            "duration_ms": dur_ms,
-                            "error": err_msg or None,
-                        }
-                    )
+                    row: dict[str, object] = {
+                        "test_id": tc.test_id,
+                        "suite": "parity" if is_parity_test(tc) else "legacy",
+                        "tier": tc.tier,
+                        "area": tc.area,
+                        "title": tc.title,
+                        "status": status,
+                        "duration_ms": dur_ms,
+                        "error": err_msg or None,
+                    }
+                    if isinstance(tc, ParityTestCase):
+                        row["phase"] = tc.phase
+                        row["features"] = list(tc.features)
+                    results.append(row)
                     tag = "PASS" if status == "PASS" else "FAIL"
                     print(f"[{idx:03d}/{len(selected):03d}] {tag} {tc.test_id} ({dur_ms}ms) - {tc.title}")
                     if err_msg:
@@ -196,14 +284,21 @@ def main(argv: list[str] | None = None) -> int:
     total_ms = int((time.monotonic() - suite_start) * 1000)
     passed = sum(1 for r in results if r["status"] == "PASS")
     failed = sum(1 for r in results if r["status"] == "FAIL")
+    legacy_passed = sum(1 for r in results if r["status"] == "PASS" and r["suite"] == "legacy")
+    parity_passed = sum(1 for r in results if r["status"] == "PASS" and r["suite"] == "parity")
 
     report_payload = {
         "run_id": run_id,
         "api_url": api_url,
         "web_url": web_url,
+        "suite_filter": args.suite,
+        "tier_filter": args.tier,
+        "phase_filter": args.phase,
         "total": len(results),
         "passed": passed,
         "failed": failed,
+        "legacy": {"total": legacy_count, "passed": legacy_passed},
+        "notion_parity": {"total": parity_count, "passed": parity_passed},
         "duration_ms": total_ms,
         "console_errors": auditor.console_errors,
         "page_errors": auditor.page_errors,
@@ -219,7 +314,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"[E2E] Summary: {passed}/{len(results)} PASSED, {failed} FAILED in {total_ms}ms "
-        f"(console_errors={len(auditor.console_errors)}, page_errors={len(auditor.page_errors)}, "
+        f"(legacy={legacy_passed}/{legacy_count}, notion_parity={parity_passed}/{parity_count}, "
+        f"console_errors={len(auditor.console_errors)}, page_errors={len(auditor.page_errors)}, "
         f"unexpected_http={len(auditor.unexpected_http)}, cleanup_warnings={len(cleanup_warnings)})"
     )
     return 0 if failed == 0 else 1

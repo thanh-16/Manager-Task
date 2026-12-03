@@ -111,7 +111,7 @@ export function DatabaseToolbar({
                     onSelectView(view);
                   }
                 }}
-                className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors sm:min-h-0 ${
+                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors sm:min-h-0 ${
                   isSelected
                     ? 'bg-accent-soft text-accent ring-1 ring-accent/25'
                     : 'text-muted hover:bg-surface-hover hover:text-ink'
@@ -130,7 +130,7 @@ export function DatabaseToolbar({
               aria-label="Tạo view"
               title="Tạo chế độ xem mới"
               onClick={onOpenCreateView}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-dashed border-line text-muted hover:border-accent/50 hover:bg-surface-hover hover:text-ink"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-dashed border-line text-muted hover:border-accent/50 hover:bg-surface-hover hover:text-ink sm:h-8 sm:w-8"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
@@ -141,7 +141,7 @@ export function DatabaseToolbar({
               type="button"
               onClick={onCreateTimelineView}
               disabled={isCreatingTimeline}
-              className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-dashed border-line px-2 py-1 text-xs font-medium text-muted hover:border-accent/50 hover:bg-surface-hover hover:text-ink disabled:opacity-50"
+              className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-dashed border-line px-2 py-1 text-xs font-medium text-muted hover:border-accent/50 hover:bg-surface-hover hover:text-ink disabled:opacity-50 sm:min-h-[32px]"
             >
               <CalendarRange className="h-3.5 w-3.5" aria-hidden="true" />
               <span>+ Timeline</span>
@@ -158,7 +158,7 @@ export function DatabaseToolbar({
             aria-expanded={openPopover === 'filter'}
             data-testid="toolbar-filter-btn"
             onClick={(e) => onToggleFilterPopover(e.currentTarget)}
-            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors sm:min-h-0 ${
+            className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors sm:min-h-0 ${
               activeFilterCount > 0 || openPopover === 'filter'
                 ? 'border-accent/40 bg-accent-soft text-accent'
                 : 'border-line bg-bg text-ink hover:bg-surface-hover'
@@ -183,7 +183,7 @@ export function DatabaseToolbar({
             aria-expanded={openPopover === 'sort'}
             data-testid="toolbar-sort-btn"
             onClick={(e) => onToggleSortPopover(e.currentTarget)}
-            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors sm:min-h-0 ${
+            className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors sm:min-h-0 ${
               activeSortCount > 0 || openPopover === 'sort'
                 ? 'border-accent/40 bg-accent-soft text-accent'
                 : 'border-line bg-bg text-ink hover:bg-surface-hover'
@@ -206,7 +206,7 @@ export function DatabaseToolbar({
             <button
               type="button"
               onClick={onResetManualOrder}
-              className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-line bg-surface px-2 py-1 text-xs font-medium text-accent hover:bg-accent-soft sm:min-h-0"
+              className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-line bg-surface px-2 py-1 text-xs font-medium text-accent hover:bg-accent-soft sm:min-h-0"
             >
               <RotateCcw className="h-3 w-3" aria-hidden="true" />
               <span>Về thứ tự cột</span>
@@ -220,7 +220,7 @@ export function DatabaseToolbar({
             aria-expanded={openPopover === 'properties'}
             data-testid="toolbar-properties-btn"
             onClick={(e) => onTogglePropertiesPopover(e.currentTarget)}
-            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors sm:min-h-0 ${
+            className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors sm:min-h-0 ${
               openPopover === 'properties'
                 ? 'border-accent/40 bg-accent-soft text-accent'
                 : 'border-line bg-bg text-ink hover:bg-surface-hover'
@@ -241,7 +241,7 @@ export function DatabaseToolbar({
               aria-expanded={openPopover === 'group'}
               data-testid="toolbar-group-btn"
               onClick={(e) => onToggleGroupPopover(e.currentTarget)}
-              className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors sm:min-h-0 ${
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors sm:min-h-0 ${
                 openPopover === 'group' || (activeViewType === 'list' && activeGroupLabel)
                   ? 'border-accent/40 bg-accent-soft text-accent'
                   : 'border-line bg-bg text-ink hover:bg-surface-hover'
@@ -299,7 +299,7 @@ export function DatabaseToolbar({
                 setSearchOpen(true);
                 window.setTimeout(() => searchInputRef.current?.focus(), 0);
               }}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-bg text-muted hover:bg-surface-hover hover:text-ink"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-line bg-bg text-muted hover:bg-surface-hover hover:text-ink sm:h-8 sm:w-8"
             >
               <Search className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
@@ -324,7 +324,7 @@ export function DatabaseToolbar({
               type="button"
               onClick={onRevertViewChanges}
               disabled={isSavingView}
-              className="inline-flex min-h-[28px] items-center gap-1 rounded-md border border-line bg-bg px-2.5 py-1 text-xs font-medium text-ink hover:bg-surface-hover disabled:opacity-50"
+              className="inline-flex min-h-[36px] items-center gap-1 rounded-md border border-line bg-bg px-2.5 py-1 text-xs font-medium text-ink hover:bg-surface-hover disabled:opacity-50 sm:min-h-[28px]"
             >
               <RotateCcw className="h-3 w-3" aria-hidden="true" />
               <span>Hoàn tác</span>
@@ -334,7 +334,7 @@ export function DatabaseToolbar({
                 type="button"
                 onClick={onSaveViewForEveryone}
                 disabled={isSavingView}
-                className="inline-flex min-h-[28px] items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50"
+                className="inline-flex min-h-[36px] items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-white hover:bg-accent-hover disabled:opacity-50 sm:min-h-[28px]"
               >
                 <Check className="h-3 w-3" aria-hidden="true" />
                 <span>{isSavingView ? 'Đang lưu...' : 'Lưu cho mọi người'}</span>

@@ -23,7 +23,10 @@ describe('TeamDesk Web Core Components', () => {
       </MemoryRouter>
     );
 
-    expect(screen.getByRole('heading', { name: 'TeamDesk' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Nghĩ là làm.' })).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { name: 'Đăng nhập vào tài khoản TeamDesk' })
+    ).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Member' }));
 
     const emailInput = screen.getByLabelText('Email nội bộ') as HTMLInputElement;
